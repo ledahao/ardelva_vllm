@@ -1,0 +1,22 @@
+Live start scripts at snapshot 2026-12-02 15:15 Asia/Shanghai.
+
+LIVE
+- Prefill (gpu-109, PID 372587): scripts/gpu109/start_prefill.sh
+  sha256 ac19fb6cee6052cb86dc3517fc4a25dfdd2d714518b66f4ff697e443a99ea972
+- Decode (gpu-107, PID 1662628): scripts/gpu107/start_decode.sh
+  sha256 ce85a61197d39ef23f96a00ed3355adf173540f0e5319c308c31b73f721581e6
+- Proxy was not started from start_proxy.sh. Live argv is live/cmdline-proxy.txt.
+  scripts/gpu107/start_proxy.sh and scripts/gpu109/start_proxy.sh are identical
+  (sha256 ee5ab3cea4d358c96913d7252001472249af7e3377c9ff1d037967ef42af9c2c)
+  and are the on-disk helper, not the process that is listening.
+
+STALE copies (kept so the two disks can be compared; do not launch these)
+- scripts/gpu107/start_prefill.sh sha256 23b4381f02fd4e06... differs from the live Prefill script.
+- scripts/gpu109/start_decode.sh sha256 a7749ba8c66d1e7a... differs from the live Decode script.
+
+IDENTICAL on both hosts
+- check_env.sh sha256 c4b57ef8918c7cb3c8d06436013de876ad589785b6599ff524cd22398508a6f0
+- start_prefill_fallback_tp4x2.sh sha256 969631795fbcb8dbf8edd0727e254bbc0ee351b4018953bc96587e7e680ca525
+- start_proxy.sh (see above)
+
+The fallback script is not the process that is running.

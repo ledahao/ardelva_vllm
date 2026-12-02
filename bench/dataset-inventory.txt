@@ -1,0 +1,3 @@
+/home/aaron/pd/bench/official-ardelva-bench-20261201/data/realtext-official/realtext_10k.jsonl 39708343 5d2a6c9f99bea079e6ca6e7d9913a7f0891b6985b7bd6e6c6f2e4bd4e460dd61
+/home/aaron/pd/bench/official-ardelva-bench-20261201/data/realtext-official/realtext_32k.jsonl 74235324 05099bfd3335852777d8e94950c657607655a064790d2b89dcb63145c80738b4
+/home/aaron/pd/bench/official-ardelva-bench-20261201/data/realtext-official/realtext_3k.jsonl 18279610 a1c55fba3d42f4e28051c015e1f7b2fc82b7e218f6e3a3b770cfc25be100f60c
