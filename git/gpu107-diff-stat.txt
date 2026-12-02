@@ -1,0 +1,7 @@
+ vllm/models/deepseek_v41/attention.py              |  34 +++-
+ vllm/models/deepseek_v41/common/engram.py          |  78 ++++++---
+ vllm/models/deepseek_v41/common/ops/cache_utils.py |  17 +-
+ .../deepseek_v41/nvidia/flashinfer_sparse.py       | 185 ++++++++++++++++-----
+ vllm/models/deepseek_v41/nvidia/model.py           |  16 +-
+ vllm/v1/attention/backends/mla/indexer.py          |  12 +-
+ 6 files changed, 268 insertions(+), 74 deletions(-)

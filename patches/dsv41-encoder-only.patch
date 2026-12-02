@@ -1,0 +1,1413 @@
+From a35de2b6530349600ca040620df2b68fc81f31c7 Mon Sep 17 00:00:00 2001
+From: wangyicong <wangyicong@bytedance.com>
+Date: Mon, 21 Sep 2026 17:55:29 +0800
+Subject: [PATCH] [Feature][KVConnector][DSv4.1] Encoder-only prefill with
+ Mooncake
+
+Implement the DeepSeek-V4.1 encoder-only Prefill handoff on direct Mooncake P/D. Keep the Mooncake transfer profile, cache-only completion, GPU completion event, explicit global cache regions, request-scoped validation, and review regressions together for one coherent contribution.
+
+Assisted-by: OpenAI Codex
+Signed-off-by: wangyicong <wangyicong@bytedance.com>
+---
+ .buildkite/test_areas/models_basic.yaml       |   3 +-
+ .../mooncake_connector_proxy.py               |   1 +
+ .../test_deepseek_v41_encoder_only_prefill.py |  81 ++++++++++++++
+ tests/v1/core/test_kv_cache_utils.py          |  69 ++++++++++++
+ tests/v1/core/test_scheduler.py               |  30 ++++++
+ tests/v1/engine/test_cache_only_prefill.py    |  62 +++++++++++
+ tests/v1/kv_connector/unit/test_config.py     |  95 +++++++++++++++++
+ .../unit/test_mooncake_connector.py           |  63 ++++++++++-
+ tests/v1/worker/test_gpu_model_runner_v2.py   |  42 +++++++-
+ vllm/config/kv_transfer.py                    |  39 ++++++-
+ vllm/config/vllm.py                           | 100 +++++++++++++++++-
+ .../v1/mooncake/mooncake_connector.py         |  40 ++++++-
+ vllm/models/deepseek_v41/amd/model.py         |   6 ++
+ vllm/models/deepseek_v41/attention.py         |  58 ++++++++--
+ vllm/models/deepseek_v41/nvidia/model.py      |  73 ++++++++++++-
+ vllm/v1/core/kv_cache_utils.py                |  64 +++++++++++
+ vllm/v1/core/sched/scheduler.py               |   8 +-
+ vllm/v1/engine/cache_only.py                  |  46 ++++++++
+ vllm/v1/engine/core.py                        |   7 ++
+ vllm/v1/engine/input_processor.py             |   6 ++
+ vllm/v1/worker/gpu/async_utils.py             |  15 +++
+ vllm/v1/worker/gpu/model_runner.py            |  20 +++-
+ 22 files changed, 903 insertions(+), 25 deletions(-)
+ create mode 100644 tests/models/test_deepseek_v41_encoder_only_prefill.py
+ create mode 100644 tests/v1/engine/test_cache_only_prefill.py
+ create mode 100644 vllm/v1/engine/cache_only.py
+
+diff --git a/.buildkite/test_areas/models_basic.yaml b/.buildkite/test_areas/models_basic.yaml
+index c2b2b054a30f..aa50d0728a30 100644
+--- a/.buildkite/test_areas/models_basic.yaml
++++ b/.buildkite/test_areas/models_basic.yaml
+@@ -237,8 +237,9 @@ steps:
+   - tests/models/test_vision.py
+   - tests/models/test_adapters.py
+   - tests/models/test_qwen3_5_mtp_config.py
++  - tests/models/test_deepseek_v41_encoder_only_prefill.py
+   - tests/models/transformers/fusers/
+   - tests/model_executor/layers/test_activation.py
+   device: cpu-small
+   commands:
+-    - pytest -v -s models/test_utils.py models/test_vision.py models/test_adapters.py models/test_qwen3_5_mtp_config.py models/transformers/fusers/ model_executor/layers/test_activation.py
++    - pytest -v -s models/test_utils.py models/test_vision.py models/test_adapters.py models/test_qwen3_5_mtp_config.py models/test_deepseek_v41_encoder_only_prefill.py models/transformers/fusers/ model_executor/layers/test_activation.py
+diff --git a/examples/disaggregated/mooncake_connector/mooncake_connector_proxy.py b/examples/disaggregated/mooncake_connector/mooncake_connector_proxy.py
+index 6815f420616c..6ff43b469b47 100644
+--- a/examples/disaggregated/mooncake_connector/mooncake_connector_proxy.py
++++ b/examples/disaggregated/mooncake_connector/mooncake_connector_proxy.py
+@@ -255,6 +255,7 @@ async def send_request_to_service(
+     req_data["kv_transfer_params"] = {
+         "do_remote_decode": True,
+         "do_remote_prefill": False,
++        "cache_only": True,
+         "transfer_id": f"xfer-{request_id}",
+     }
+     req_data["stream"] = False
+diff --git a/tests/models/test_deepseek_v41_encoder_only_prefill.py b/tests/models/test_deepseek_v41_encoder_only_prefill.py
+new file mode 100644
+index 000000000000..3987404b4437
+--- /dev/null
++++ b/tests/models/test_deepseek_v41_encoder_only_prefill.py
+@@ -0,0 +1,81 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++from types import SimpleNamespace
++from unittest.mock import Mock
++
++import pytest
++import torch
++
++from vllm.config.kv_transfer import dsv41_encoder_only_boundary_layer
++from vllm.models.deepseek_v41.nvidia import model as dsv41_model
++
++pytestmark = [pytest.mark.cpu_test, pytest.mark.skip_global_cleanup]
++
++
++class _Embedding(torch.nn.Module):
++    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
++        return input_ids.to(torch.float32).unsqueeze(1).expand(-1, 2)
++
++
++class _RecordingLayer(dsv41_model.DeepseekV4DecoderLayer):
++    def __init__(self) -> None:
++        torch.nn.Module.__init__(self)
++        self.full_calls = 0
++        self.cache_calls = 0
++        self.global_cache: torch.Tensor | None = None
++
++    def forward(self, x, *args, **kwargs):
++        self.full_calls += 1
++        x = x + 1
++        state = torch.ones_like(x)
++        return x, state, state, state, state, None
++
++    def write_global_cache(self, x, *args, **kwargs):
++        self.cache_calls += 1
++        self.global_cache = x.clone()
++        return x
++
++
++@pytest.mark.parametrize("decoder_replay_start", [21, 40])
++def test_encoder_only_prefill_stops_at_global_cache_boundary(
++    monkeypatch, decoder_replay_start
++):
++    """The 40-layer path runs 20 full layers plus the L20 producer only."""
++    monkeypatch.setattr(
++        dsv41_model,
++        "get_pp_group",
++        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
++    )
++    model = dsv41_model.DeepseekV4Model.__new__(dsv41_model.DeepseekV4Model)
++    torch.nn.Module.__init__(model)
++    layers = [_RecordingLayer() for _ in range(40)]
++    model.embed_tokens = _Embedding()
++    model.layers = torch.nn.ModuleList(layers)
++    model.start_layer = 0
++    model.end_layer = len(layers)
++    model.use_native_mega_moe = False
++    model.engram_hash = None
++    model.engram_dp_shared_memory = False
++    model.use_sequence_parallel = False
++    model.aux_hidden_state_layers = set()
++    model.encoder_only_prefill = True
++    model.decoder_replay_start = decoder_replay_start
++    model.decoder_replay_layers = Mock()
++    model.encoder_only_boundary_layer = dsv41_encoder_only_boundary_layer(
++        SimpleNamespace(
++            num_hidden_layers=40,
++            kv_source_layer_ids=[2, 8, 14, 20],
++            index_source_layer_ids=[2, 8, 14, 20, 24, 28, 32, 36],
++        )
++    )
++
++    input_ids = torch.tensor([2, 3])
++    output = model(input_ids, torch.arange(2), None)
++
++    expected_boundary_input = model.embed_input_ids(input_ids) + 20
++    torch.testing.assert_close(output, expected_boundary_input)
++    torch.testing.assert_close(layers[20].global_cache, expected_boundary_input)
++    assert sum(layer.full_calls for layer in layers) == 20
++    assert sum(layer.cache_calls for layer in layers) == 1
++    assert all(layer.full_calls == 0 for layer in layers[20:])
++    model.decoder_replay_layers.assert_not_called()
+diff --git a/tests/v1/core/test_kv_cache_utils.py b/tests/v1/core/test_kv_cache_utils.py
+index 7923e34d0fcd..20bdff9a96e9 100644
+--- a/tests/v1/core/test_kv_cache_utils.py
++++ b/tests/v1/core/test_kv_cache_utils.py
+@@ -528,6 +528,75 @@ def test_kv_cache_config_selects_prefix_cacheable_groups():
+     assert config.prefix_cacheable_groups == (full_group,)
+ 
+ 
++@pytest.mark.skip_global_cleanup
++def test_dsv41_encoder_only_profile_transfers_global_groups_only():
++    global_group = KVCacheGroupSpec(
++        [
++            "language_model.model.layers.2.attn",
++            "language_model.model.layers.2.attn.indexer.k_cache",
++            "language_model.model.layers.20.attn",
++            "language_model.model.layers.20.attn.indexer.k_cache",
++        ],
++        new_kv_cache_spec(),
++    )
++    swa_group = KVCacheGroupSpec(
++        ["swa"],
++        SlidingWindowMLASpec(
++            block_size=16,
++            num_kv_heads=1,
++            head_size=64,
++            dtype=torch.float32,
++            sliding_window=128,
++            bounded_replay=True,
++        ),
++    )
++    continuation_group = KVCacheGroupSpec(
++        ["compressor_state"],
++        CircularBufferSpec(
++            block_size=8,
++            num_kv_heads=1,
++            head_size=64,
++            head_size_v=0,
++            dtype=torch.float32,
++        ),
++    )
++    draft_group = KVCacheGroupSpec(
++        ["language_model.speculator.layers.0.attn"], new_kv_cache_spec()
++    )
++    groups = [global_group, swa_group, continuation_group, draft_group]
++
++    kv_cache_utils._apply_dsv41_encoder_only_transfer_profile(groups, (2, 20), (2, 20))
++
++    assert [group.enable_kv_transfer for group in groups] == [
++        True,
++        False,
++        False,
++        False,
++    ]
++
++
++@pytest.mark.skip_global_cleanup
++def test_dsv41_encoder_only_profile_rejects_missing_or_mixed_global_state():
++    global_name = "model.layers.20.attn"
++    index_name = "model.layers.20.attn.indexer.k_cache"
++    with pytest.raises(ValueError, match="missing required global cache groups"):
++        kv_cache_utils._apply_dsv41_encoder_only_transfer_profile(
++            [KVCacheGroupSpec([global_name], new_kv_cache_spec())], (20,), (20,)
++        )
++
++    with pytest.raises(ValueError, match="do not mix with local state"):
++        kv_cache_utils._apply_dsv41_encoder_only_transfer_profile(
++            [
++                KVCacheGroupSpec(
++                    [global_name, index_name, "draft.layers.0.attn"],
++                    new_kv_cache_spec(),
++                )
++            ],
++            (20,),
++            (20,),
++        )
++
++
+ def test_kv_cache_blocks_selects_requested_groups():
+     blocks = KVCacheBlocks(
+         (
+diff --git a/tests/v1/core/test_scheduler.py b/tests/v1/core/test_scheduler.py
+index 2451ea5ec006..62857b2bc672 100644
+--- a/tests/v1/core/test_scheduler.py
++++ b/tests/v1/core/test_scheduler.py
+@@ -7056,6 +7056,36 @@ def test_encoder_instance_finishes_request_once_prompt_is_consumed():
+     assert request.num_output_tokens == 0
+ 
+ 
++@pytest.mark.skip_global_cleanup
++def test_dsv41_cache_only_prefill_finishes_without_sampling():
++    scheduler = create_scheduler(
++        max_num_batched_tokens=1024,
++        use_kv_connector=mock_kv(matched_tokens=0, is_async=False),
++        kv_role="kv_producer",
++    )
++    scheduler.is_dsv41_encoder_only_prefill = True
++    scheduler.connector.request_finished = Mock(return_value=(True, None))
++    (request,) = create_requests(num_requests=1, num_tokens=32, max_tokens=8)
++    request.kv_transfer_params = {
++        "do_remote_decode": True,
++        "cache_only": True,
++        "transfer_id": "xfer-test",
++    }
++    scheduler.add_request(request)
++
++    output = scheduler.schedule()
++    outputs = scheduler.update_from_output(
++        output,
++        make_empty_encoder_model_runner_output(output),
++    )[0].outputs
++
++    assert request.status == RequestStatus.FINISHED_STOPPED
++    assert request.num_output_tokens == 0
++    assert outputs[0].kv_transfer_params is None
++    assert request.request_id in scheduler.requests
++    scheduler.connector.request_finished.assert_called_once()
++
++
+ @pytest.mark.parametrize("ec_role", ["ec_producer", "ec_consumer"])
+ def test_encoder_input_skipped_when_connector_already_has_the_item(ec_role: str):
+     """Neither role re-encodes what the connector already holds.
+diff --git a/tests/v1/engine/test_cache_only_prefill.py b/tests/v1/engine/test_cache_only_prefill.py
+new file mode 100644
+index 000000000000..11aab3167e55
+--- /dev/null
++++ b/tests/v1/engine/test_cache_only_prefill.py
+@@ -0,0 +1,62 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Cache-only requests must be validated before engine admission."""
++
++from types import SimpleNamespace
++from unittest.mock import MagicMock
++
++import pytest
++
++from vllm.exceptions import VLLMValidationError
++from vllm.sampling_params import SamplingParams
++from vllm.v1.engine.input_processor import InputProcessor
++
++pytestmark = [pytest.mark.cpu_test, pytest.mark.skip_global_cleanup]
++
++
++@pytest.mark.parametrize(
++    ("invalid_field", "error"),
++    [
++        (None, None),
++        ("cache_only", "cache-only remote decode"),
++        ("transfer_id", "transfer_id"),
++        ("prompt_logprobs", "does not support prompt logprobs"),
++    ],
++)
++def test_frontend_validates_cache_only_request_before_engine_admission(
++    invalid_field, error
++):
++    processor = InputProcessor.__new__(InputProcessor)
++    processor.vllm_config = SimpleNamespace(
++        is_dsv41_encoder_only_prefill=True,
++        parallel_config=SimpleNamespace(
++            data_parallel_size=1,
++            data_parallel_size_local=1,
++            local_engines_only=False,
++        ),
++    )
++    processor.model_config = SimpleNamespace(max_model_len=128)
++    processor.renderer = SimpleNamespace(tokenizer=None, get_eos_token_id=lambda: 2)
++    processor.generation_config_fields = {}
++    processor._validate_params = MagicMock()
++    processor._validate_lora = MagicMock()
++    processor._validate_model_inputs = MagicMock()
++    prompt = {"type": "tokens", "prompt_token_ids": [1, 2, 3]}
++    transfer_params = {
++        "do_remote_decode": True,
++        "cache_only": True,
++        "transfer_id": "xfer-test",
++    }
++    transfer_params.pop(invalid_field, None)
++    params = SamplingParams(
++        max_tokens=1,
++        prompt_logprobs=1 if invalid_field == "prompt_logprobs" else None,
++        extra_args={"kv_transfer_params": transfer_params},
++    )
++
++    if error is not None:
++        with pytest.raises(VLLMValidationError, match=error):
++            processor.process_inputs("req", prompt, params, ("generate",))
++    else:
++        request = processor.process_inputs("req", prompt, params, ("generate",))
++        assert request.request_id == "req"
+diff --git a/tests/v1/kv_connector/unit/test_config.py b/tests/v1/kv_connector/unit/test_config.py
+index 019b8d1504ac..8f2f8a6a710c 100644
+--- a/tests/v1/kv_connector/unit/test_config.py
++++ b/tests/v1/kv_connector/unit/test_config.py
+@@ -3,6 +3,9 @@
+ 
+ """Tests for KV cache offloading configuration."""
+ 
++from types import SimpleNamespace
++from typing import cast
++
+ import pytest
+ 
+ from vllm.config import CacheConfig, KVTransferConfig, ParallelConfig, VllmConfig
+@@ -11,6 +14,98 @@
+ pytestmark = pytest.mark.cpu_test
+ 
+ 
++@pytest.fixture
++def dsv41_handoff_config():
++    return SimpleNamespace(
++        uses_dsv41_encoder_only_handoff=True,
++        kv_transfer_config=KVTransferConfig(
++            kv_connector="MooncakeConnector",
++            kv_role="kv_producer",
++            dsv41_encoder_only_prefill=True,
++        ),
++        model_config=SimpleNamespace(
++            architecture="DeepseekV41ForCausalLM",
++            hf_text_config=SimpleNamespace(
++                sliding_window=128,
++                num_hidden_layers=40,
++                kv_source_layer_ids=(2, 8, 14, 20),
++                index_source_layer_ids=(2, 8, 14, 20, 24, 28, 32, 36),
++            ),
++        ),
++        use_v2_model_runner=True,
++        parallel_config=SimpleNamespace(
++            pipeline_parallel_size=1,
++            prefill_context_parallel_size=1,
++            use_ubatching=False,
++        ),
++        cache_config=SimpleNamespace(swa_bounded_replay=True),
++        scheduler_config=SimpleNamespace(async_scheduling=False),
++        speculative_config=None,
++    )
++
++
++@pytest.mark.parametrize("role", ["kv_producer", "kv_consumer"])
++@pytest.mark.skip_global_cleanup
++def test_dsv41_encoder_only_handoff_requires_bounded_replay(dsv41_handoff_config, role):
++    config = dsv41_handoff_config
++    config.kv_transfer_config.kv_role = role
++    VllmConfig._verify_dsv41_encoder_only_handoff(cast(VllmConfig, config))
++    config.cache_config.swa_bounded_replay = False
++    with pytest.raises(ValueError, match="requires SWA bounded replay"):
++        VllmConfig._verify_dsv41_encoder_only_handoff(cast(VllmConfig, config))
++
++
++@pytest.mark.skip_global_cleanup
++def test_dsv41_encoder_only_handoff_separates_producer_compile_hash():
++    hashes = [
++        KVTransferConfig(
++            kv_connector="MooncakeConnector",
++            kv_role=role,
++            dsv41_encoder_only_prefill=True,
++        ).compute_hash()
++        for role in ("kv_producer", "kv_consumer")
++    ]
++    assert hashes[0] != hashes[1]
++
++
++@pytest.mark.parametrize(
++    ("section", "field", "value", "error"),
++    [
++        (
++            "kv_transfer_config",
++            "kv_connector",
++            "MooncakeStoreConnector",
++            "direct MooncakeConnector",
++        ),
++        ("parallel_config", "pipeline_parallel_size", 2, "requires PP=1"),
++        (
++            "scheduler_config",
++            "async_scheduling",
++            True,
++            "requires --no-async-scheduling",
++        ),
++        (
++            "model_config.hf_text_config",
++            "index_source_layer_ids",
++            (2, 8, 14),
++            "complete Main-KV/Indexer-K sources",
++        ),
++    ],
++)
++@pytest.mark.skip_global_cleanup
++def test_dsv41_encoder_only_handoff_rejects_unsupported_config(
++    dsv41_handoff_config, section, field, value, error
++):
++    target = dsv41_handoff_config
++    for name in section.split("."):
++        target = getattr(target, name)
++    setattr(target, field, value)
++    with pytest.raises(ValueError, match=error):
++        VllmConfig._verify_dsv41_encoder_only_handoff(
++            cast(VllmConfig, dsv41_handoff_config)
++        )
++
++
+ class _StubLMCacheMPConnector:
+     """Stand-in for LMCacheMPConnector used in config-translation tests.
+ 
+diff --git a/tests/v1/kv_connector/unit/test_mooncake_connector.py b/tests/v1/kv_connector/unit/test_mooncake_connector.py
+index d326615aad8f..9584b5b393ce 100644
+--- a/tests/v1/kv_connector/unit/test_mooncake_connector.py
++++ b/tests/v1/kv_connector/unit/test_mooncake_connector.py
+@@ -27,6 +27,7 @@
+     KVConnectorRole,
+     MooncakeConnector,
+     MooncakeConnectorMetadata,
++    MooncakeConnectorScheduler,
+     MooncakeConnectorWorker,
+     MooncakeXferMetadata,
+     MooncakeXferResponse,
+@@ -41,6 +42,7 @@
+     _has_opaque_packed_row,
+     _pp_mismatch_hides_packed_layers,
+     _validate_asymmetric_region_lengths,
++    _validate_dsv41_cache_only_regions,
+     get_mooncake_bootstrap_addr,
+     should_launch_bootstrap_server,
+ )
+@@ -1095,6 +1097,58 @@ def test_scheduler_request_finished():
+     assert "id-1" in scheduler_connector._reqs_not_processed
+ 
+ 
++@pytest.mark.cpu_test
++@pytest.mark.skip_global_cleanup
++def test_encoder_only_cache_ready_triggers_mooncake_transfer():
++    """A completed cache-only P request is sendable without a sampled token."""
++    vllm_config = create_vllm_config(
++        kv_connector="MooncakeConnector", kv_role="kv_producer"
++    )
++    assert vllm_config.kv_transfer_config is not None
++    vllm_config.kv_transfer_config.dsv41_encoder_only_prefill = True
++    connector = MooncakeConnectorScheduler(
++        vllm_config,
++        "test-engine",
++        _make_test_kv_cache_config(),
++    )
++    request = create_request(request_id=1, do_remote_decode=True)
++    assert request.kv_transfer_params is not None
++    request.kv_transfer_params.update(transfer_id="xfer-1", cache_only=True)
++    request.num_computed_tokens = request.num_prompt_tokens
++    request.status = RequestStatus.FINISHED_STOPPED
++
++    delay_free, _ = connector.request_finished(request, ([10, 11],))
++
++    assert delay_free
++    assert connector._reqs_need_send[request.request_id][1] == [[10, 11]]
++
++    connector._reqs_need_send.clear()
++    request.num_computed_tokens -= 1
++    delay_free, _ = connector.request_finished(request, ([12],))
++    assert not delay_free
++    assert request.request_id not in connector._reqs_need_send
++
++    request.num_computed_tokens = request.num_prompt_tokens
++    request.status = RequestStatus.FINISHED_ABORTED
++    delay_free, _ = connector.request_finished(request, ([13],))
++    assert not delay_free
++    assert request.request_id not in connector._reqs_need_send
++
++
++@pytest.mark.cpu_test
++@pytest.mark.skip_global_cleanup
++def test_encoder_only_mooncake_rejects_extra_consumer_cache_regions():
++    main = TransferRegion("model.layers.20.attn", 20, 0, 512, 512)
++    indexer = TransferRegion("model.layers.20.attn.indexer.k_cache", 20, 0, 132, 132)
++    swa = TransferRegion("model.layers.20.attn.swa_cache", 20, 0, 512, 512)
++
++    assert _validate_dsv41_cache_only_regions([main, indexer], [main, indexer]) is None
++    assert (
++        _validate_dsv41_cache_only_regions([main, indexer], [main, indexer, swa])
++        is not None
++    )
++
++
+ @contextlib.contextmanager
+ def patch_worker_dependencies():
+     """Helper to mock all distributed and network dependencies for Worker tests."""
+@@ -2144,9 +2198,12 @@ def test_pp_mismatch_rejects_opaque_row_in_both_directions():
+     )
+ 
+ 
+-def test_prepare_transfer_regions_reuses_success_and_error():
+-    """A peer layout is built once. Re-registering drops the cache."""
++@pytest.mark.parametrize("encoder_only", [False, True])
++def test_prepare_transfer_regions_reuses_success_and_error(encoder_only):
++    """Validate all layer names before coalescing and cache each peer layout."""
+     worker, _, _, _ = _register_sliced_packed_mla([0, 1])
++    assert worker.vllm_config.kv_transfer_config is not None
++    worker.vllm_config.kv_transfer_config.dsv41_encoder_only_prefill = encoder_only
+     regions = worker._get_transfer_regions(
+         worker.kv_caches_base_addr,
+         worker.block_len_per_layer,
+@@ -2198,6 +2255,8 @@ def counting(*args, **kwargs):
+     )
+     failed = worker._prepare_transfer_regions(mismatch)
+     assert failed[2] is not None
++    if encoder_only:
++        assert "matching Main-KV/Indexer-K" in failed[2]
+     assert calls == 4
+     assert worker._prepare_transfer_regions(mismatch)[2] == failed[2]
+     assert calls == 4
+diff --git a/tests/v1/worker/test_gpu_model_runner_v2.py b/tests/v1/worker/test_gpu_model_runner_v2.py
+index 2e0c7271ce62..85bc1331fd80 100644
+--- a/tests/v1/worker/test_gpu_model_runner_v2.py
++++ b/tests/v1/worker/test_gpu_model_runner_v2.py
+@@ -3,7 +3,7 @@
+ 
+ import contextlib
+ from types import SimpleNamespace
+-from unittest.mock import Mock
++from unittest.mock import MagicMock, Mock
+ 
+ import pytest
+ import torch
+@@ -18,6 +18,7 @@
+     MambaSpec,
+     UniformTypeKVCacheSpecs,
+ )
++from vllm.v1.worker.gpu.async_utils import AsyncCacheOnlyOutput
+ from vllm.v1.worker.gpu.block_table import BlockTables
+ from vllm.v1.worker.gpu.model_runner import ExecuteModelState, GPUModelRunner
+ 
+@@ -58,6 +59,45 @@ def test_non_last_pp_rank_uses_global_batch_for_sample_feedback():
+     runner.pcp_manager.restore_for_sampling.assert_not_called()
+ 
+ 
++@pytest.mark.cpu_test
++@pytest.mark.skip_global_cleanup
++def test_cache_only_runner_waits_for_kv_writes_before_output(monkeypatch):
++    event = MagicMock()
++    main_stream = object()
++    monkeypatch.setattr(torch, "Event", MagicMock(return_value=event))
++    runner = GPUModelRunner.__new__(GPUModelRunner)
++    input_batch = SimpleNamespace(
++        req_ids=["req"], idx_mapping=torch.tensor([0], dtype=torch.int32)
++    )
++    runner.execute_model_state = SimpleNamespace(
++        input_batch=input_batch,
++        attn_metadata=None,
++        slot_mappings_by_layer=None,
++        hidden_states=torch.ones(1, 1),
++        aux_hidden_states=None,
++        dp_sync=None,
++        finished_req_ids=set(),
++        ec_connector_output=None,
++        routed_experts=None,
++        cudagraph_stats=None,
++    )
++    runner.is_last_pp_rank = True
++    runner.is_dsv41_encoder_only_prefill = True
++    runner.postprocess_num_computed_tokens = MagicMock()
++    runner.model_state = SimpleNamespace(postprocess_state=MagicMock())
++    runner.kv_connector = SimpleNamespace(post_forward=MagicMock(return_value=None))
++    runner.main_stream = main_stream
++    runner.eplb = SimpleNamespace(step=MagicMock())
++
++    output = runner.sample_tokens(None)
++
++    assert isinstance(output, AsyncCacheOnlyOutput)
++    event.record.assert_called_once_with(main_stream)
++    event.synchronize.assert_not_called()
++    assert output.get_output().sampled_token_ids == [[]]
++    event.synchronize.assert_called_once()
++
++
+ def test_qsa_circular_group_uses_custom_slot_mapping(monkeypatch):
+     runner = GPUModelRunner.__new__(GPUModelRunner)
+     runner.max_model_len = 262144
+diff --git a/vllm/config/kv_transfer.py b/vllm/config/kv_transfer.py
+index 59eb4c80be2d..fa427a7ea6e3 100644
+--- a/vllm/config/kv_transfer.py
++++ b/vllm/config/kv_transfer.py
+@@ -13,6 +13,27 @@
+ KVRole = Literal[KVProducer, KVConsumer]
+ 
+ 
++def dsv41_encoder_only_boundary_layer(hf_config: Any) -> int:
++    """Validate the supported V4.1 global-cache topology and return its cut."""
++    kv_sources = tuple(getattr(hf_config, "kv_source_layer_ids", ()) or ())
++    index_sources = tuple(getattr(hf_config, "index_source_layer_ids", ()) or ())
++    if (
++        getattr(hf_config, "num_hidden_layers", None) != 40
++        or not kv_sources
++        or max(kv_sources) != 20
++        or not set(kv_sources) <= set(index_sources)
++    ):
++        raise ValueError(
++            "dsv41_encoder_only_prefill requires the 40-layer V4.1-Flash "
++            "topology with complete Main-KV/Indexer-K sources through L20."
++        )
++    if 20 in (getattr(hf_config, "engram_layer_ids", ()) or ()):
++        raise ValueError(
++            "The dsv41_encoder_only_prefill boundary cannot be an Engram layer."
++        )
++    return 20
++
++
+ def hisparse_host_pool_gib(
+     kv_transfer_config: "KVTransferConfig | None",
+ ) -> float | None:
+@@ -90,6 +111,16 @@ class KVTransferConfig:
+     'recompute': reschedule the request to recompute failed blocks
+     'fail': immediately fail the request with an error finish reason (default)"""
+ 
++    dsv41_encoder_only_prefill: bool = False
++    """DeepSeek-V4.1 encoder-only P/D handoff on MooncakeConnector.
++
++    Both MooncakeConnector roles must enable this option. The producer
++    stops after publishing the final global Main-KV/Indexer-K source and
++    completes cache-only requests without sampling. The consumer transfers
++    only the model's global Main-KV/Indexer-K state and reconstructs local
++    SWA/draft state.
++    """
++
+     def compute_hash(self) -> str:
+         """WARNING: Whenever a new field is added to this config,
+         ensure that it is included in the factors list if
+@@ -101,9 +132,11 @@ def compute_hash(self) -> str:
+         excluding anything before input ids/embeddings and after
+         the final hidden states.
+         """
+-        # no factors to consider.
+-        # this config will not affect the computation graph.
+-        factors: list[Any] = []
++        factors: list[Any] = (
++            [self.dsv41_encoder_only_prefill, self.kv_role]
++            if self.dsv41_encoder_only_prefill
++            else []
++        )
+         hash_str = safe_hash(str(factors).encode(), usedforsecurity=False).hexdigest()
+         return hash_str
+ 
+diff --git a/vllm/config/vllm.py b/vllm/config/vllm.py
+index 281666a63392..6d545059cc18 100644
+--- a/vllm/config/vllm.py
++++ b/vllm/config/vllm.py
+@@ -38,7 +38,7 @@
+ from .engram import EngramConfig, model_has_engram_layers
+ from .kernel import KernelConfig
+ from .kv_events import KVEventsConfig
+-from .kv_transfer import KVTransferConfig
++from .kv_transfer import KVTransferConfig, dsv41_encoder_only_boundary_layer
+ from .load import LoadConfig
+ from .logging import LoggingConfig
+ from .lora import LoRAConfig
+@@ -588,6 +588,20 @@ def is_mm_encoder_only(self) -> bool:
+         )
+         return bool(mm_config and mm_config.mm_encoder_only)
+ 
++    @property
++    def uses_dsv41_encoder_only_handoff(self) -> bool:
++        kv_config = self.kv_transfer_config
++        return bool(kv_config and kv_config.dsv41_encoder_only_prefill)
++
++    @property
++    def is_dsv41_encoder_only_prefill(self) -> bool:
++        kv_config = self.kv_transfer_config
++        return bool(
++            kv_config
++            and kv_config.dsv41_encoder_only_prefill
++            and kv_config.kv_role == "kv_producer"
++        )
++
+     @property
+     def max_concurrent_batches(self) -> int:
+         # PP requires PP-size concurrent batches to fill the pipeline.
+@@ -2213,6 +2227,7 @@ def has_blocked_weights():
+         # before the HMA check below, which inspects the connector class.
+         self._post_init_kv_transfer_config()
+         self._verify_aux_output_compatibility()
++        self._verify_dsv41_encoder_only_handoff()
+ 
+         # Hybrid KV cache manager (HMA) runtime rules:
+         # - Explicit enable (--no-disable-kv-cache-manager): error if runtime
+@@ -2926,6 +2941,89 @@ def _resolve_mm_encoder_only(self) -> None:
+             )
+         mm_config.mm_encoder_only = True
+ 
++    def _verify_dsv41_encoder_only_handoff(self) -> None:
++        """Fail closed outside RFC #57738's initial validation boundary."""
++        if not self.uses_dsv41_encoder_only_handoff:
++            return
++
++        kv_config = self.kv_transfer_config
++        model_config = self.model_config
++        assert kv_config is not None
++        if kv_config.kv_connector != "MooncakeConnector":
++            raise ValueError(
++                "dsv41_encoder_only_prefill currently supports direct "
++                "MooncakeConnector P/D transfer only."
++            )
++        if kv_config.kv_role not in ("kv_producer", "kv_consumer"):
++            raise ValueError(
++                "dsv41_encoder_only_prefill requires a dedicated kv_producer or "
++                "kv_consumer instance."
++            )
++        if (
++            model_config is None
++            or model_config.architecture != "DeepseekV41ForCausalLM"
++        ):
++            raise ValueError(
++                "dsv41_encoder_only_prefill currently supports "
++                "DeepseekV41ForCausalLM only."
++            )
++        if not self.use_v2_model_runner:
++            raise ValueError("dsv41_encoder_only_prefill requires model runner V2.")
++        if self.parallel_config.pipeline_parallel_size != 1:
++            raise ValueError("dsv41_encoder_only_prefill requires PP=1.")
++        if self.parallel_config.prefill_context_parallel_size != 1:
++            raise ValueError(
++                "dsv41_encoder_only_prefill does not support prefill context "
++                "parallelism."
++            )
++        if self.parallel_config.use_ubatching:
++            raise ValueError(
++                "dsv41_encoder_only_prefill does not support DBO or microbatching."
++            )
++        if (
++            kv_config.kv_role == "kv_producer"
++            and self.scheduler_config.async_scheduling
++        ):
++            raise ValueError(
++                "The dsv41_encoder_only_prefill producer requires "
++                "--no-async-scheduling while cache-only completion does not "
++                "consume output placeholders."
++            )
++        if not self.cache_config.swa_bounded_replay:
++            raise ValueError("dsv41_encoder_only_prefill requires SWA bounded replay.")
++        target_window = getattr(model_config.hf_text_config, "sliding_window", None)
++        if target_window != 128:
++            raise ValueError(
++                "dsv41_encoder_only_prefill currently requires the validated "
++                "128-token target window."
++            )
++        dsv41_encoder_only_boundary_layer(model_config.hf_text_config)
++        if kv_config.kv_role == "kv_producer" and self.speculative_config is not None:
++            raise ValueError(
++                "The dsv41_encoder_only_prefill producer must not configure a "
++                "speculator; DSpark is initialized on the consumer."
++            )
++        if (
++            kv_config.kv_role == "kv_consumer"
++            and self.speculative_config is not None
++            and not self.speculative_config.use_dspark()
++        ):
++            raise ValueError(
++                "dsv41_encoder_only_prefill only supports DSpark speculative "
++                "decoding on the consumer."
++            )
++        if kv_config.kv_role == "kv_consumer" and self.speculative_config is not None:
++            draft_window = getattr(
++                self.speculative_config.draft_model_config.hf_config,
++                "sliding_window",
++                None,
++            )
++            if draft_window is None or draft_window > target_window:
++                raise ValueError(
++                    "The DSpark window must be known and no wider than the "
++                    "128-token replay window."
++                )
++
+     def _resolve_mm_processor_device(self) -> None:
+         """Settle `--mm-processor-device=auto` now that the EC role is known.
+ 
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py
+index 172d41efdb45..454a9afbddbc 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py
+@@ -6,7 +6,7 @@
+ import queue
+ import threading
+ import time
+-from collections import defaultdict
++from collections import Counter, defaultdict
+ from collections.abc import Collection
+ from concurrent.futures import ThreadPoolExecutor
+ from dataclasses import dataclass
+@@ -592,6 +592,25 @@ def _pp_mismatch_hides_packed_layers(
+     )
+ 
+ 
++def _validate_dsv41_cache_only_regions(
++    producer_regions: list[TransferRegion],
++    consumer_regions: list[TransferRegion],
++) -> str | None:
++    """Require both Mooncake roles to register the same global cache layers."""
++    producer_layers = Counter(
++        (region.layer_name, region.layer_index) for region in producer_regions
++    )
++    consumer_layers = Counter(
++        (region.layer_name, region.layer_index) for region in consumer_regions
++    )
++    if producer_layers != consumer_layers:
++        return (
++            "DeepSeek-V4.1 cache-only Mooncake handoff requires matching "
++            "Main-KV/Indexer-K regions on producer and consumer."
++        )
++    return None
++
++
+ def _get_tensor_dense_flag(tensor: torch.Tensor) -> bool | None:
+     is_dense = getattr(tensor, "is_non_overlapping_and_dense", None)
+     if callable(is_dense):
+@@ -882,6 +901,7 @@ def __init__(
+         self.is_kv_consumer: bool = (
+             vllm_config.kv_transfer_config.kv_role == "kv_consumer"
+         )
++        self.is_dsv41_encoder_only_prefill = vllm_config.is_dsv41_encoder_only_prefill
+         logger.info("Initializing Mooncake Transfer Engine Scheduler %s", engine_id)
+ 
+         self._is_hma_required = (
+@@ -1131,7 +1151,17 @@ def request_finished(
+ 
+         assert not self.is_kv_consumer
+ 
+-        if request.status != RequestStatus.FINISHED_LENGTH_CAPPED:
++        cache_only_ready = (
++            self.is_dsv41_encoder_only_prefill
++            and params.get("cache_only")
++            and request.status == RequestStatus.FINISHED_STOPPED
++            and request.num_computed_tokens >= request.num_prompt_tokens
++            and request.num_output_tokens == 0
++        )
++        if (
++            request.status != RequestStatus.FINISHED_LENGTH_CAPPED
++            and not cache_only_ready
++        ):
+             # Also include the case of a P/D Prefill request with immediate
+             # block free (eg abort). Stop tracking this request.
+             self._reqs_not_processed.add(params["transfer_id"])
+@@ -2642,6 +2672,12 @@ def finish(
+             remote_shared,
+             remote_row_offsets,
+         )
++        if self.vllm_config.is_dsv41_encoder_only_prefill:
++            profile_error = _validate_dsv41_cache_only_regions(
++                local_regions, remote_regions
++            )
++            if profile_error is not None:
++                return finish([], [], profile_error)
+         pre_align_local = local_regions
+         pre_align_remote = remote_regions
+         local_regions, remote_regions, align_err = _align_transfer_regions(
+diff --git a/vllm/models/deepseek_v41/amd/model.py b/vllm/models/deepseek_v41/amd/model.py
+index cff72f12dc22..bfec080572e1 100644
+--- a/vllm/models/deepseek_v41/amd/model.py
++++ b/vllm/models/deepseek_v41/amd/model.py
+@@ -399,6 +399,12 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
+     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
+         super().__init__()
+ 
++        if vllm_config.is_dsv41_encoder_only_prefill:
++            raise NotImplementedError(
++                "dsv41_encoder_only_prefill is currently implemented for NVIDIA "
++                "GPUs only."
++            )
++
+         config = vllm_config.model_config.hf_config
+         quant_config = vllm_config.quant_config
+         self.config = config
+diff --git a/vllm/models/deepseek_v41/attention.py b/vllm/models/deepseek_v41/attention.py
+index 73d9c0c7233d..13d42ad746eb 100644
+--- a/vllm/models/deepseek_v41/attention.py
++++ b/vllm/models/deepseek_v41/attention.py
+@@ -721,6 +721,32 @@ def _wo_b_proj(self, z: torch.Tensor | QuantizedActivation) -> torch.Tensor:
+         # Small batches stay on the unfused path, which is faster there.
+         return sp_reduce_scatter(self.wo_b(z))
+ 
++    def write_global_cache(
++        self, positions: torch.Tensor, hidden_states: torch.Tensor
++    ) -> None:
++        """Publish this source layer's Main KV and Indexer K without attention."""
++        compressor = self.compressor
++        indexer = self.indexer
++        if (
++            not self.is_kv_source
++            or compressor is None
++            or indexer is None
++            or not indexer.owns_k
++        ):
++            raise RuntimeError(
++                f"Layer {self.layer_id} is not a complete global-cache producer."
++            )
++
++        latent = compressor(self._compressor_kv_score(hidden_states), positions)
++        aux_stream = self.aux_stream_list[0] if self.aux_stream_list else None
++        maybe_execute_in_parallel(
++            lambda: indexer.insert_cache(latent, positions, self.indexer_rotary_emb),
++            lambda: compressor.insert_cache(latent, positions, self.rotary_emb),
++            self.ln_events[0],
++            self.ln_events[1],
++            aux_stream,
++        )
++
+     def _alloc_attn_out(
+         self, num_tokens: int, hidden_states: torch.Tensor
+     ) -> "torch.Tensor | QuantizedActivation":
+@@ -920,17 +946,7 @@ def _run_parallel_input_projections(
+         aux_fns: list[Callable[[], Any] | None] = [None, None]
+ 
+         if self.compressor is not None:
+-            # Local ref so the closure keeps a non-None type for mypy.
+-            compressor = self.compressor
+-
+-            def compressor_kv_score() -> torch.Tensor:
+-                return torch.mm(
+-                    hidden_states,
+-                    compressor.fused_wkv_wgate.weight.T,
+-                    out_dtype=torch.float32,
+-                )
+-
+-            aux_fns[0] = compressor_kv_score
++            aux_fns[0] = lambda: self._compressor_kv_score(hidden_states)
+ 
+         if self.indexer is not None:
+             indexer = self.indexer
+@@ -954,6 +970,15 @@ def indexer_weights_proj() -> torch.Tensor:
+ 
+         return qr_kv, kv_score, indexer_weights
+ 
++    def _compressor_kv_score(self, hidden_states: torch.Tensor) -> torch.Tensor:
++        compressor = self.compressor
++        assert compressor is not None
++        return torch.mm(
++            hidden_states,
++            compressor.fused_wkv_wgate.weight.T,
++            out_dtype=torch.float32,
++        )
++
+     @eager_break_during_capture
+     def _sparse_indexer_and_attn(
+         self,
+@@ -1482,6 +1507,17 @@ def forward(
+ 
+         return self.forward_q(qr, qr_scale, indexer_weights, positions, rotary_emb)
+ 
++    def insert_cache(
++        self,
++        latent: torch.Tensor | None,
++        positions: torch.Tensor,
++        rotary_emb: nn.Module,
++    ) -> None:
++        """Publish Indexer K without constructing query/scoring inputs."""
++        if not self.owns_k:
++            raise RuntimeError("Only a KV-source indexer can publish Indexer K.")
++        self._produce_k(latent, positions, rotary_emb)
++
+     def _wq_b_proj(
+         self,
+         qr: torch.Tensor | QuantizedActivation,
+diff --git a/vllm/models/deepseek_v41/nvidia/model.py b/vllm/models/deepseek_v41/nvidia/model.py
+index bd91e8f12b4f..2179c9cef66b 100644
+--- a/vllm/models/deepseek_v41/nvidia/model.py
++++ b/vllm/models/deepseek_v41/nvidia/model.py
+@@ -12,6 +12,7 @@
+ import vllm.envs as envs
+ from vllm.config import VllmConfig
+ from vllm.config.kernel import MEGA_MOE_BACKENDS, NATIVE_MEGA_MOE_BACKENDS
++from vllm.config.kv_transfer import dsv41_encoder_only_boundary_layer
+ from vllm.distributed import (
+     get_engram_dp_size,
+     get_pp_group,
+@@ -623,6 +624,52 @@ def forward(
+             torch.cuda.current_stream().wait_stream(mhc_stream)
+         return x, residual, post_mix, res_mix, ffn_pre, previous_aux
+ 
++    def write_global_cache(
++        self,
++        x: torch.Tensor | MoEOutput,
++        positions: torch.Tensor,
++        pre_mix: torch.Tensor,
++        post_mix: torch.Tensor,
++        res_mix: torch.Tensor,
++        residual: torch.Tensor,
++    ) -> torch.Tensor:
++        """Run the boundary pre-mix and publish global cache state only."""
++        if self.engram is not None:
++            raise RuntimeError("The encoder-only boundary cannot be an Engram layer.")
++
++        mhc_stream = self.mhc_stream
++        if mhc_stream is not None and (
++            in_piecewise_cudagraph()
++            or not 0 < positions.shape[0] <= MHC_OVERLAP_MAX_TOKENS
++        ):
++            mhc_stream = None
++        residual, post_mix, res_mix, x, _, _ = mhc_shifted_post_pre(
++            x,
++            residual,
++            post_mix,
++            res_mix,
++            self.hc_attn_fn,
++            self.hc_attn_scale,
++            self.hc_attn_base,
++            self.rms_norm_eps,
++            self.hc_eps,
++            self.hc_eps,
++            self.hc_post_alpha,
++            self.hc_sinkhorn_iters,
++            pre_mix=pre_mix,
++            norm_weight=self.attn_norm.weight,
++            norm_eps=self.attn_norm.variance_epsilon,
++            capture_aux=False,
++            stream=mhc_stream,
++            reduce_results=self.fuse_mhc_all_reduce,
++        )
++        if self.use_sequence_parallel:
++            x = sp_all_gather(x)[: positions.shape[0]]
++        self.attn.write_global_cache(positions, x)
++        if mhc_stream is not None:
++            torch.cuda.current_stream().wait_stream(mhc_stream)
++        return x
++
+ 
+ class DeepseekV4Model(nn.Module, EagleModelMixin):
+     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
+@@ -651,6 +698,10 @@ def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
+         self.hc_mult = config.hc_mult
+         self.hc_dim = self.hc_mult * config.hidden_size
+         self.rms_norm_eps = config.rms_norm_eps
++        self.encoder_only_prefill = vllm_config.is_dsv41_encoder_only_prefill
++        self.encoder_only_boundary_layer: int | None = None
++        if self.encoder_only_prefill:
++            self.encoder_only_boundary_layer = dsv41_encoder_only_boundary_layer(config)
+ 
+         # Three aux streams: one per non-default input GEMM in
+         # DeepseekV4Attention._run_parallel_input_projections
+@@ -761,7 +812,8 @@ def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
+         self.decoder_replay_start = self.end_layer
+         cut = max(config.kv_source_layer_ids)
+         if (
+-            cut < self.end_layer - 1
++            not self.encoder_only_prefill
++            and cut < self.end_layer - 1
+             and self._decoder_replay_supported(vllm_config, cut)
+             and self.layers[cut].attn.swa_cache_layer.bounded_replay
+         ):
+@@ -952,8 +1004,14 @@ def forward(
+             assert intermediate_tensors is not None
+             pre_mix = intermediate_tensors["pre_mix"]
+         aux_hidden_by_layer: dict[int, torch.Tensor] = {}
++        first_pass_end = (
++            self.encoder_only_boundary_layer
++            if self.encoder_only_prefill
++            else self.decoder_replay_start
++        )
++        assert first_pass_end is not None
+         hidden_states, residual, post_mix, res_mix, pre_mix = self._run_layers(
+-            range(self.start_layer, self.decoder_replay_start),
++            range(self.start_layer, first_pass_end),
+             hidden_states,
+             positions,
+             input_ids,
+@@ -965,6 +1023,17 @@ def forward(
+             engram_hashes,
+             engram_mask,
+         )
++        if self.encoder_only_prefill:
++            boundary_layer = self.layers[first_pass_end]
++            assert isinstance(boundary_layer, DeepseekV4DecoderLayer)
++            return boundary_layer.write_global_cache(
++                hidden_states,
++                positions,
++                pre_mix,
++                post_mix,
++                res_mix,
++                residual,
++            )
+         late_aux: list[torch.Tensor] = []
+         if self.decoder_replay_layers is not None:
+             hidden_states, pre_mix, *late_aux = self.decoder_replay_layers(
+diff --git a/vllm/v1/core/kv_cache_utils.py b/vllm/v1/core/kv_cache_utils.py
+index 46934d530b54..e4652eae6d17 100644
+--- a/vllm/v1/core/kv_cache_utils.py
++++ b/vllm/v1/core/kv_cache_utils.py
+@@ -2698,6 +2698,62 @@ def _project_kv_cache_groups_to_worker(
+     return projected_groups
+ 
+ 
++def _apply_dsv41_encoder_only_transfer_profile(
++    kv_cache_groups: list[KVCacheGroupSpec],
++    kv_source_layer_ids: Sequence[int],
++    index_source_layer_ids: Sequence[int],
++) -> None:
++    """Select the model's explicit Main-KV and Indexer-K producer groups.
++
++    DeepSeek-V4.1's bounded-replay SWA and compressor continuation groups are
++    reconstructed on D. Draft groups are also D-local. A mixed target/local
++    group would advertise uninitialized bytes, so it must fail rather than
++    inheriting the prefix-cacheability of its aggregate spec.
++    """
++    source_ids = set(kv_source_layer_ids)
++    if not source_ids or not source_ids <= set(index_source_layer_ids):
++        raise ValueError(
++            "dsv41_encoder_only_prefill requires an Indexer-K producer for "
++            "every Main-KV source."
++        )
++    expected_suffixes = {
++        suffix
++        for layer_id in source_ids
++        for suffix in (
++            f".layers.{layer_id}.attn",
++            f".layers.{layer_id}.attn.indexer.k_cache",
++        )
++    }
++    seen_suffixes: set[str] = set()
++    for group in kv_cache_groups:
++        selected = {
++            suffix
++            for name in group.layer_names
++            for suffix in expected_suffixes
++            if name.endswith(suffix)
++        }
++        if selected and (
++            len(selected) != len(group.layer_names)
++            or not group.kv_cache_spec.prefix_cacheable
++        ):
++            raise ValueError(
++                "dsv41_encoder_only_prefill requires global Main-KV/Indexer-K "
++                "groups that do not mix with local state."
++            )
++        if selected & seen_suffixes:
++            raise ValueError(
++                "dsv41_encoder_only_prefill found duplicate global cache groups."
++            )
++        group.enable_kv_transfer = bool(selected)
++        seen_suffixes.update(selected)
++
++    if seen_suffixes != expected_suffixes:
++        raise ValueError(
++            "dsv41_encoder_only_prefill is missing required global cache "
++            f"groups: {sorted(expected_suffixes - seen_suffixes)}."
++        )
++
++
+ def get_kv_cache_configs(
+     vllm_config: VllmConfig,
+     kv_cache_specs: list[dict[str, KVCacheSpec]],
+@@ -2771,6 +2827,14 @@ def get_kv_cache_configs(
+         _project_kv_cache_groups_to_worker(global_kv_cache_groups, worker_spec)
+         for worker_spec in kv_cache_specs
+     ]
++    if vllm_config.uses_dsv41_encoder_only_handoff:
++        hf_config = vllm_config.model_config.hf_text_config
++        for groups in projected_groups_per_worker:
++            _apply_dsv41_encoder_only_transfer_profile(
++                groups,
++                hf_config.kv_source_layer_ids,
++                hf_config.index_source_layer_ids,
++            )
+ 
+     # If `num_gpu_blocks_override` is set, the cache size that will actually
+     # be allocated is decoupled from the profiled `available_memory`:
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index b390f1aadb57..a43b504efc69 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -114,6 +114,7 @@ def __init__(
+         self.structured_output_manager = structured_output_manager
+         self.is_encoder_decoder = vllm_config.model_config.is_encoder_decoder
+         self.is_mm_encoder_only = vllm_config.is_mm_encoder_only
++        self.is_dsv41_encoder_only_prefill = vllm_config.is_dsv41_encoder_only_prefill
+ 
+         # include_finished_set controls whether a separate set of finished
+         # request ids should be included in the EngineCoreOutputs returned
+@@ -2115,7 +2116,12 @@ def update_from_output(
+             status_before_stop = request.status
+ 
+             # Check for stop and update request status.
+-            if new_token_ids:
++            if self.is_dsv41_encoder_only_prefill:
++                assert not new_token_ids
++                if request.num_computed_tokens >= request.num_prompt_tokens:
++                    request.status = RequestStatus.FINISHED_STOPPED
++                    stopped = True
++            elif new_token_ids:
+                 new_token_ids, stopped = self._update_request_with_output(
+                     request, new_token_ids, is_stale=output_is_stale
+                 )
+diff --git a/vllm/v1/engine/cache_only.py b/vllm/v1/engine/cache_only.py
+new file mode 100644
+index 000000000000..8d4b752c70ce
+--- /dev/null
++++ b/vllm/v1/engine/cache_only.py
+@@ -0,0 +1,46 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Request-scoped validation for cache-only P/D prefill."""
++
++from typing import Any
++
++from vllm.exceptions import VLLMValidationError
++from vllm.pooling_params import PoolingParams
++from vllm.sampling_params import SamplingParams
++
++
++def validate_dsv41_cache_only_request(
++    sampling_params: SamplingParams | None,
++    pooling_params: PoolingParams | None,
++    has_mm_features: bool,
++) -> None:
++    """Reject unsupported P requests before they reach the EngineCore loop."""
++    if pooling_params is not None or sampling_params is None:
++        raise VLLMValidationError(
++            "dsv41_encoder_only_prefill supports generative requests only."
++        )
++    extra_args = sampling_params.extra_args
++    params: Any = (
++        extra_args.get("kv_transfer_params") if isinstance(extra_args, dict) else None
++    )
++    if (
++        not isinstance(params, dict)
++        or not params.get("do_remote_decode")
++        or params.get("do_remote_prefill")
++        or not params.get("cache_only")
++        or not isinstance(params.get("transfer_id"), str)
++        or not params["transfer_id"]
++    ):
++        raise VLLMValidationError(
++            "A dsv41_encoder_only_prefill producer requires a cache-only "
++            "remote decode request with a Mooncake transfer_id."
++        )
++    if has_mm_features:
++        raise VLLMValidationError(
++            "dsv41_encoder_only_prefill initially supports text-only requests."
++        )
++    if sampling_params.prompt_logprobs is not None:
++        raise VLLMValidationError(
++            "dsv41_encoder_only_prefill does not support prompt logprobs; use "
++            "the conventional P/D path."
++        )
+diff --git a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
+index cc0a8bedddf3..3bc22333d054 100644
+--- a/vllm/v1/engine/core.py
++++ b/vllm/v1/engine/core.py
+@@ -74,6 +74,7 @@
+     UtilityOutput,
+     UtilityResult,
+ )
++from vllm.v1.engine.cache_only import validate_dsv41_cache_only_request
+ from vllm.v1.engine.tensor_ipc import TensorIpcReceiver
+ from vllm.v1.engine.utils import (
+     EngineHandshakeMetadata,
+@@ -1055,6 +1056,12 @@ def preprocess_add_request(self, request: EngineCoreRequest) -> tuple[Request, i
+         # Note on thread safety: no race condition.
+         # `mm_receiver_cache` is reset at the end of LLMEngine init,
+         # and will only be accessed in the input processing thread afterwards.
++        if self.vllm_config.is_dsv41_encoder_only_prefill:
++            validate_dsv41_cache_only_request(
++                request.sampling_params,
++                request.pooling_params,
++                bool(request.mm_features),
++            )
+         if self.mm_receiver_cache is not None and request.mm_features:
+             request.mm_features = self.mm_receiver_cache.get_and_update_features(
+                 request.mm_features
+diff --git a/vllm/v1/engine/input_processor.py b/vllm/v1/engine/input_processor.py
+index fa68eb8ec2f4..b2c4294cc9f0 100644
+--- a/vllm/v1/engine/input_processor.py
++++ b/vllm/v1/engine/input_processor.py
+@@ -33,6 +33,7 @@
+ from vllm.utils.diffusion import validate_diffusion_sampling_params
+ from vllm.utils.jsontree import json_iter_leaves
+ from vllm.v1.engine import EngineCoreRequest
++from vllm.v1.engine.cache_only import validate_dsv41_cache_only_request
+ from vllm.v1.kv_hints import KvHintsEnvelope
+ 
+ logger = init_logger(__name__)
+@@ -485,6 +486,11 @@ def process_inputs(
+                     )
+                 )
+ 
++        if self.vllm_config.is_dsv41_encoder_only_prefill:
++            validate_dsv41_cache_only_request(
++                sampling_params, pooling_params, bool(mm_features)
++            )
++
+         return EngineCoreRequest(
+             request_id=request_id,
+             prompt_token_ids=prompt_token_ids,
+diff --git a/vllm/v1/worker/gpu/async_utils.py b/vllm/v1/worker/gpu/async_utils.py
+index 647b0c297ccc..b861c2520e71 100644
+--- a/vllm/v1/worker/gpu/async_utils.py
++++ b/vllm/v1/worker/gpu/async_utils.py
+@@ -112,6 +112,21 @@ def drafter_end(self) -> None:
+             self._step = None
+ 
+ 
++class AsyncCacheOnlyOutput(AsyncModelRunnerOutput):
++    """Publish a zero-token result only after this rank's KV writes finish."""
++
++    def __init__(
++        self, model_runner_output: ModelRunnerOutput, main_stream: torch.cuda.Stream
++    ) -> None:
++        self.model_runner_output = model_runner_output
++        self.ready_event = torch.Event(blocking=True)
++        self.ready_event.record(main_stream)
++
++    def get_output(self) -> ModelRunnerOutput:
++        self.ready_event.synchronize()
++        return self.model_runner_output
++
++
+ class AsyncOutput(AsyncModelRunnerOutput):
+     def __init__(
+         self,
+diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+index 1b9d0608e26e..7c22d5aa2fc9 100644
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -84,6 +84,7 @@
+ from vllm.v1.worker.cp_utils import check_attention_cp_compatibility
+ from vllm.v1.worker.gpu import pcp_manager as pcp
+ from vllm.v1.worker.gpu.async_utils import (
++    AsyncCacheOnlyOutput,
+     AsyncOutput,
+     AsyncPoolingOutput,
+     StepTimingCollector,
+@@ -201,6 +202,7 @@ def __init__(self, vllm_config: VllmConfig, device: torch.device):
+         )
+         self.observability_config = vllm_config.observability_config
+         self.jit_warmup_registry = JitWarmupRegistry(vllm_config)
++        self.is_dsv41_encoder_only_prefill = vllm_config.is_dsv41_encoder_only_prefill
+ 
+         self.device = device
+         self.dtype = self.model_config.dtype
+@@ -2072,7 +2074,7 @@ def execute_model(
+     @step_eplb_after()
+     def sample_tokens(
+         self, grammar_output: GrammarOutput | None
+-    ) -> AsyncOutput | ModelRunnerOutput | None:
++    ) -> AsyncOutput | AsyncCacheOnlyOutput | ModelRunnerOutput | None:
+         if self.execute_model_state is None:
+             # The prior execute_model call must have failed.
+             return None
+@@ -2110,6 +2112,22 @@ def sample_tokens(
+             output = ModelRunnerOutput.with_kv_conn_output_only(kv_connector_output)
+             return ModelRunnerOutput.with_ec_conn_output(output, ec_connector_output)
+ 
++        if self.is_dsv41_encoder_only_prefill:
++            self.postprocess_num_computed_tokens(input_batch)
++            self.model_state.postprocess_state(input_batch.idx_mapping, 0)
++            kv_connector_output = self.kv_connector.post_forward(finished_req_ids)
++            output = ModelRunnerOutput(
++                req_ids=input_batch.req_ids,
++                req_id_to_index={
++                    req_id: i for i, req_id in enumerate(input_batch.req_ids)
++                },
++                sampled_token_ids=[[] for _ in input_batch.req_ids],
++                kv_connector_output=kv_connector_output,
++                ec_connector_output=ec_connector_output,
++                cudagraph_stats=cudagraph_stats,
++            )
++            return AsyncCacheOnlyOutput(output, self.main_stream)
++
+         # Last rank: sample tokens
+         assert hidden_states is not None
+         draft_hidden_states = hidden_states
