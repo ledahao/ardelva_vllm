@@ -1,0 +1,7 @@
+role=proxy
+pid=3052953
+alive=yes
+start_time=二 12月  8 09:30:10 2026
+etime= 1-17:17:30
+cwd=/home/aaron/src/vllm
+exe=/home/aaron/.local/share/uv/python/cpython-3.12.16-linux-x86_64-gnu/bin/python3.12

@@ -1,0 +1,10 @@
+vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py
+vllm/model_executor/layers/quantization/utils/flashinfer_fp4_moe.py
+vllm/models/deepseek_v41/attention.py
+vllm/models/deepseek_v41/common/engram.py
+vllm/models/deepseek_v41/common/ops/cache_utils.py
+vllm/models/deepseek_v41/nvidia/flashinfer_sparse.py
+vllm/models/deepseek_v41/nvidia/model.py
+vllm/v1/attention/backends/mla/indexer.py
+vllm/v1/core/block_pool.py
+vllm/v1/core/sched/scheduler.py

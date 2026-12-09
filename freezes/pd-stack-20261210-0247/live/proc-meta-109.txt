@@ -1,0 +1,6 @@
+host=gpu-109
+hostname=user
+date=2026-12-10 02:48:00 CST
+prefill_pid=18323
+LISTEN 0      2048         0.0.0.0:9001       0.0.0.0:*    users:(("VLLM::APIServer",pid=18693,fd=38),("VLLM::APIServer",pid=18692,fd=38),("vllm",pid=18323,fd=38))
+LISTEN 0      2048         0.0.0.0:9998       0.0.0.0:*    users:(("VLLM::Worker_DP",pid=18813,fd=278))                                                            

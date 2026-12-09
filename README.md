@@ -2,6 +2,8 @@
 
 Freeze of the live Ardelva DeepSeek-V4.1 disaggregated Prefill/Decode stack, taken **2026-12-02 15:15 Asia/Shanghai** (verified 15:15:50–15:15:53). Copy-paste start parameters are in [LAUNCH.md](LAUNCH.md). Official-shared 3K bench commands are in [BENCH.md](BENCH.md).
 
+A later freeze, taken 2026-12-10 02:47 Asia/Shanghai, is at [freezes/pd-stack-20261210-0247/](freezes/pd-stack-20261210-0247/).
+
 The archive this tree was taken from is `pd-stack-20261202-1513.tar.gz`, sha256 `f9774c47e7f495d1cb116671be20235b957a9c4be39fb9b1fc2180771b2f725c`. The package's own notes are kept verbatim as [snapshot-readme.md](snapshot-readme.md). `SHA256SUMS` checks every freeze file; its original `README.md` line now names `snapshot-readme.md`.
 
 ## What was running

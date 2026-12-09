@@ -1,0 +1,7 @@
+role=decode
+pid=2617983
+alive=yes
+start_time=日 12月  6 07:40:36 2026
+etime= 3-19:07:05
+cwd=/home/aaron/src/vllm
+exe=/home/aaron/.local/share/uv/python/cpython-3.12.16-linux-x86_64-gnu/bin/python3.12

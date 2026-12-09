@@ -1,0 +1,30 @@
+Live start scripts at snapshot 2026-12-10 02:47 Asia/Shanghai.
+
+LIVE
+- Prefill (gpu-109, PID 18323): scripts/gpu109/start_prefill.sh
+  sha256 ac19fb6cee6052cb86dc3517fc4a25dfdd2d714518b66f4ff697e443a99ea972
+  Log header: === start_prefill.sh 2026-12-08T09:26:50+0800 ===
+  Log file: /home/aaron/pd/logs/vllm-prefill-dp2tp4ep8-20261208-092650.log
+- Decode (gpu-107, PID 2617983): scripts/gpu107/start_decode.sh
+  sha256 ce85a61197d39ef23f96a00ed3355adf173540f0e5319c308c31b73f721581e6
+  Log file: /home/aaron/pd/logs/vllm-decode-t401u-08c-20261206-074036.log
+  Started 2026-12-06 07:40:36 Asia/Shanghai (still live at snapshot).
+- Proxy (gpu-107, PID 3052953): argv matches scripts/gpu107/start_proxy.sh's
+  python landing, but the live log is
+  /home/aaron/pd/logs/vllm-pd-proxy-t414u-20261208-093011.log (t414u-stamped),
+  not the script's default date-named log. Treat the on-disk helper as the
+  copyable recipe; the process was started 2026-12-08 09:30:10 Asia/Shanghai.
+  scripts/gpu107/start_proxy.sh and scripts/gpu109/start_proxy.sh are identical
+  (sha256 ee5ab3cea4d358c96913d7252001472249af7e3377c9ff1d037967ef42af9c2c).
+
+STALE copies (kept so the two disks can be compared; do not launch these)
+- scripts/gpu107/start_prefill.sh sha256 23b4381f02fd4e06... differs from the live Prefill script.
+- scripts/gpu109/start_decode.sh sha256 a7749ba8c66d1e7a... differs from the live Decode script.
+
+IDENTICAL on both hosts
+- check_env.sh sha256 c4b57ef8918c7cb3c8d06436013de876ad589785b6599ff524cd22398508a6f0
+- start_prefill_fallback_tp4x2.sh sha256 969631795fbcb8dbf8edd0727e254bbc0ee351b4018953bc96587e7e680ca525
+- start_proxy.sh (see above)
+
+All five deploy-tp4dp2ep8 scripts are byte-identical to the 2026-12-02 freeze
+copies for the same host. The fallback script is not the process that is running.

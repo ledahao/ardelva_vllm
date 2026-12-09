@@ -1,0 +1,7 @@
+pwd=/home/aaron/src/vllm
+HEAD=208c5837d803cfc2d4e39f41423faee7acc9e837
+HEAD_SHORT=208c583
+BRANCH=deploy/dsv41-encoder-prefill-tp2
+DESCRIBE=208c583-dirty
+COMMIT_DATE=2026-10-30 10:38:06 +0800
+COMMIT_SUBJECT=Add two-GPU DeepSeek V4.1 cache-only prefill deployment

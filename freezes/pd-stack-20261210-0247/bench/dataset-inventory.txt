@@ -1,0 +1,12 @@
+Datasets referenced by formal-t414u (not copied):
+realtext-official dir: /home/aaron/pd/bench/official-ardelva-bench-20261201/data/realtext-official
+  total 129136
+  drwxrwxr-x 2 aaron aaron     4096 Dec  1 08:37 .
+  drwxrwxr-x 7 aaron aaron     4096 Dec  1 11:54 ..
+  -rw-rw-r-- 1 aaron aaron 39708343 Dec  1 08:37 realtext_10k.jsonl
+  -rw-rw-r-- 1 aaron aaron 74235324 Dec  1 08:37 realtext_32k.jsonl
+  -rw-rw-r-- 1 aaron aaron 18279610 Dec  1 08:37 realtext_3k.jsonl
+ShareGPT_V3_nonempty_prompt.json
+  -rw-rw-r-- 1 aaron aaron 646054975 Dec  1 08:39 /home/aaron/pd/bench/official-ardelva-bench-20261201/data/ShareGPT_V3_nonempty_prompt.json
+InstructCoder / edit_10k_char snapshots under data/snapshots/
+custom agent_traces: /home/aaron/bench/fixtures/custom/agent_traces.jsonl

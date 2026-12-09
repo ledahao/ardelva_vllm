@@ -1,0 +1,1091 @@
+diff --git a/examples/disaggregated/mooncake_connector/mooncake_connector_proxy.py b/examples/disaggregated/mooncake_connector/mooncake_connector_proxy.py
+index 6ff43b4..139490e 100644
+--- a/examples/disaggregated/mooncake_connector/mooncake_connector_proxy.py
++++ b/examples/disaggregated/mooncake_connector/mooncake_connector_proxy.py
+@@ -5,7 +5,9 @@ import argparse
+ import asyncio
+ import ipaddress
+ import itertools
++import json
+ import os
++import re
+ import urllib
+ import uuid
+ from contextlib import asynccontextmanager
+@@ -13,7 +15,7 @@ from typing import Any
+ 
+ import httpx
+ from fastapi import FastAPI, HTTPException, Request
+-from fastapi.responses import StreamingResponse
++from fastapi.responses import JSONResponse, Response
+ 
+ 
+ def maybe_wrap_ipv6_address(address: str) -> str:
+@@ -247,6 +249,32 @@ def get_next_client(app, service_type: str):
+         raise ValueError(f"Unknown service type: {service_type}")
+ 
+ 
++def log_lifecycle(request_id, side, event, **fields):
++    if os.environ.get("MOONCAKE_BRIEF28_PROBE") == "1":
++        print(
++            "mooncake_proxy "
++            + json.dumps(
++                dict(
++                    request_id=request_id,
++                    transfer_id=f"xfer-{request_id}",
++                    side=side,
++                    event=event,
++                    monotonic=asyncio.get_running_loop().time(),
++                    **fields,
++                )
++            ),
++            flush=True,
++        )
++
++
++def connection_trace(request_id, side):
++    async def trace(event, _info):
++        if event.startswith(("connection.connect_tcp.", "connection.start_tls.")):
++            log_lifecycle(request_id, side, event)
++
++    return {"trace": trace} if os.environ.get("MOONCAKE_BRIEF28_PROBE") == "1" else {}
++
++
+ async def send_request_to_service(
+     client_info: dict, dp_rank: int, endpoint: str, req_data: dict, request_id: str
+ ):
+@@ -270,88 +298,317 @@ async def send_request_to_service(
+         "X-data-parallel-rank": str(dp_rank),
+     }
+ 
+-    response = await client_info["client"].post(
+-        endpoint, json=req_data, headers=headers
+-    )
+-    response.raise_for_status()
++    probe = os.environ.get("MOONCAKE_BRIEF28_PROBE") == "1"
++    if probe:
++        started = asyncio.get_running_loop().time()
++        engine_id = client_info["dp_engine_id"].get(dp_rank)
++        print(
++            f"brief28 p_submit transfer_id=xfer-{request_id} "
++            f"dp={dp_rank} engine_id={engine_id}",
++            flush=True,
++        )
++    log_lifecycle(request_id, "prefill", "submit")
++    try:
++        async with client_info["client"].stream(
++            "POST",
++            endpoint,
++            json=req_data,
++            headers=headers,
++            extensions=connection_trace(request_id, "prefill"),
++        ) as response:
++            log_lifecycle(request_id, "prefill", "headers", status=response.status_code)
++            response.raise_for_status()
++            body = await response.aread()
++            if body and "json" in response.headers.get("content-type", ""):
++                payload = response.json()
++                if isinstance(payload, dict) and (
++                    payload.get("error") or payload.get("object") == "error"
++                ):
++                    raise ValueError("Prefill returned an error envelope")
++    except (Exception, asyncio.CancelledError) as exc:
++        log_lifecycle(request_id, "prefill", "failed", exception=type(exc).__name__)
++        if probe:
++            elapsed = asyncio.get_running_loop().time() - started
++            print(
++                f"brief28 p_http transfer_id=xfer-{request_id} "
++                f"dp={dp_rank} engine_id={engine_id} "
++                f"exception={type(exc).__name__} elapsed={elapsed:.3f}",
++                flush=True,
++            )
++        raise
++    log_lifecycle(request_id, "prefill", "complete")
++    if probe:
++        elapsed = asyncio.get_running_loop().time() - started
++        print(
++            f"brief28 p_http transfer_id=xfer-{request_id} "
++            f"dp={dp_rank} engine_id={engine_id} "
++            f"status={response.status_code} elapsed={elapsed:.3f}",
++            flush=True,
++        )
++
+ 
+-    # CRITICAL: Release connection back to pool
+-    await response.aclose()
++def is_error_event(data):
++    if '"error"' not in data:
++        return False
++    try:
++        payload = json.loads(data)
++    except ValueError:
++        return False
++    return isinstance(payload, dict) and (
++        bool(payload.get("error"))
++        or payload.get("object") == "error"
++        or payload.get("type") == "error"
++    )
+ 
+ 
+-async def stream_service_response(
+-    prefill_client_info: dict,
+-    prefill_dp_rank: int,
+-    decode_client_info: dict,
+-    endpoint: str,
+-    req_data: dict,
+-    request_id: str,
+-):
+-    """Asynchronously stream response from a service using a client from the pool."""
++async def read_decode(client, endpoint, payload, request_id, frames):
+     headers = {
+         "Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}",
+         "X-Request-Id": request_id,
+     }
+-
+-    req_data["kv_transfer_params"] = {
+-        "do_remote_decode": False,
+-        "do_remote_prefill": True,
+-        "remote_bootstrap_addr": prefill_client_info["bootstrap_addr"],
+-        "remote_engine_id": prefill_client_info["dp_engine_id"][prefill_dp_rank],
+-        "transfer_id": f"xfer-{request_id}",
+-    }
+-
+-    async with decode_client_info["client"].stream(
+-        "POST", endpoint, json=req_data, headers=headers
+-    ) as response:
+-        response.raise_for_status()
+-        async for chunk in response.aiter_bytes():
+-            yield chunk
+-
+-
+-async def _handle_completions(api: str, request: Request):
+-    if not app.state.ready.is_set():
+-        raise HTTPException(status_code=503, detail="Service Unavailable")
+-
++    terminal = b""
++    terminal_kind = "complete"
++    log_lifecycle(request_id, "decode", "submit")
+     try:
+-        req_data = await request.json()
+-        request_id = str(uuid.uuid4())
+-
+-        # Get the next prefill client in round-robin fashion
+-        prefill_client_info, prefill_dp_rank = get_next_client(request.app, "prefill")
+-
+-        # Send request to prefill service
+-        asyncio.create_task(
++        async with client.stream(
++            "POST",
++            endpoint,
++            json=payload,
++            headers=headers,
++            extensions=connection_trace(request_id, "decode"),
++        ) as response:
++            log_lifecycle(request_id, "decode", "headers", status=response.status_code)
++            response.raise_for_status()
++            if not payload.get("stream"):
++                terminal = await response.aread()
++            else:
++                lines = []
++                async for line in response.aiter_lines():
++                    if line:
++                        lines.append(line)
++                        continue
++                    if not lines:
++                        continue
++                    frame = ("\n".join(lines) + "\n\n").encode()
++                    data = "\n".join(
++                        item[5:].removeprefix(" ")
++                        for item in lines
++                        if item.startswith("data:")
++                    )
++                    lines.clear()
++                    # Keep [DONE] until both upstreams have completed. Continue
++                    # reading to release the HTTP connection on the healthy path.
++                    if data.strip() == "[DONE]":
++                        terminal = frame
++                    elif not terminal:
++                        if is_error_event(data):
++                            log_lifecycle(request_id, "decode", "error_event")
++                            terminal = frame
++                            terminal_kind = "upstream_error"
++                            break
++                        await frames.put((frame, "frame"))
++        await frames.put((terminal, terminal_kind))
++        log_lifecycle(request_id, "decode", "complete")
++    except asyncio.CancelledError:
++        log_lifecycle(request_id, "decode", "cancelled")
++        raise
++    except Exception as exc:  # noqa: BLE001 - Relay all producer errors to the response.
++        log_lifecycle(request_id, "decode", "failed", exception=type(exc).__name__)
++        await frames.put((b"", "decode_failed"))
++
++
++class CoordinatedResponse(Response):
++    def __init__(self, prefill, decode, endpoint, payload, headers):
++        self.prefill = prefill
++        self.decode = decode
++        self.endpoint = endpoint
++        self.payload = payload
++        self.correlation = headers
++        super().__init__(
++            headers=headers,
++            media_type="text/event-stream"
++            if payload.get("stream")
++            else "application/json",
++        )
++        del self.headers["content-length"]
++
++    async def __call__(self, scope, receive, send):
++        async def wait_disconnect():
++            while (await receive())["type"] != "http.disconnect":
++                pass
++
++        serve = asyncio.create_task(self.serve(scope, receive, send))
++        disconnect = asyncio.create_task(wait_disconnect())
++        try:
++            await asyncio.wait((serve, disconnect), return_when=asyncio.FIRST_COMPLETED)
++            if serve.done():
++                serve.result()
++            elif disconnect.done():
++                disconnect.result()
++        finally:
++            serve.cancel()
++            disconnect.cancel()
++            await asyncio.gather(serve, disconnect, return_exceptions=True)
++
++    async def serve(self, scope, receive, send):
++        request_id = self.correlation["X-Request-Id"]
++        frames = asyncio.Queue(maxsize=1)
++        client_info, rank = self.prefill
++        decode_payload = dict(
++            self.payload,
++            kv_transfer_params={
++                "do_remote_decode": False,
++                "do_remote_prefill": True,
++                "remote_bootstrap_addr": client_info["bootstrap_addr"],
++                "remote_engine_id": self.correlation["X-Remote-Engine-Id"],
++                "transfer_id": self.correlation["X-Transfer-Id"],
++            },
++        )
++        p_task = asyncio.create_task(
+             send_request_to_service(
+-                prefill_client_info, prefill_dp_rank, api, req_data, request_id
++                client_info, rank, self.endpoint, self.payload, request_id
+             )
+         )
+ 
+-        decode_client_info = get_next_client(request.app, "decode")
+-
+-        # Stream response from decode service
+-        async def generate_stream():
+-            async for chunk in stream_service_response(
+-                prefill_client_info,
+-                prefill_dp_rank,
+-                decode_client_info,
+-                api,
+-                req_data,
+-                request_id=request_id,
++        async def decode():
++            # On an already determined Prefill failure, skip the Decode POST.
++            if p_task.done() and p_task.exception() is not None:
++                log_lifecycle(request_id, "decode", "skipped")
++                return
++            await read_decode(
++                self.decode, self.endpoint, decode_payload, request_id, frames
++            )
++
++        d_task = asyncio.create_task(decode())
++
++        def cancel_decode_on_failure(task):
++            if (
++                not task.cancelled()
++                and task.exception() is not None
++                and not d_task.done()
++                and not d_task.cancelling()
+             ):
+-                yield chunk
++                d_task.cancel()
++
++        p_task.add_done_callback(cancel_decode_on_failure)
++        started = False
++        frame_task = None
++        error = None
++        try:
++            while True:
++                frame_task = asyncio.create_task(frames.get())
++                if not p_task.done():
++                    await asyncio.wait(
++                        (p_task, frame_task), return_when=asyncio.FIRST_COMPLETED
++                    )
++                if p_task.done() and p_task.exception() is not None:
++                    error = "prefill_failed"
++                    break
++                body, kind = await frame_task
++                if kind == "complete" and not p_task.done():
++                    # Decode finished or drained first. Resolve Prefill before
++                    # committing success, including for non-streaming requests.
++                    await asyncio.wait((p_task,))
++                if p_task.done() and p_task.exception() is not None:
++                    error = "prefill_failed"
++                elif kind == "decode_failed":
++                    error = kind
++                if error:
++                    break
++                if not started:
++                    await send(
++                        {
++                            "type": "http.response.start",
++                            "status": 200,
++                            "headers": self.raw_headers,
++                        }
++                    )
++                    started = True
++                    # Slow downstream writes can race a Prefill failure.
++                    if p_task.done() and p_task.exception() is not None:
++                        error = "prefill_failed"
++                        break
++                terminal = kind != "frame"
++                await send(
++                    {
++                        "type": "http.response.body",
++                        "body": body,
++                        "more_body": not terminal,
++                    }
++                )
++                if terminal:
++                    break
++
++            if error:
++                log_lifecycle(
++                    request_id, "proxy", "failed", code=error, started=started
++                )
++                payload = {
++                    "error": {
++                        "type": "upstream_error",
++                        "code": error,
++                        "message": "Prefill request failed"
++                        if error == "prefill_failed"
++                        else "Decode request failed",
++                        "request_id": request_id,
++                        "transfer_id": self.correlation["X-Transfer-Id"],
++                    }
++                }
++                if started:
++                    body = b"data: " + json.dumps(payload).encode() + b"\n\n"
++                    await send(
++                        {"type": "http.response.body", "body": body, "more_body": False}
++                    )
++                else:
++                    await JSONResponse(
++                        payload, status_code=502, headers=self.correlation
++                    )(scope, receive, send)
++        finally:
++            tasks = [p_task, d_task]
++            if frame_task is not None:
++                tasks.append(frame_task)
++            # The Prefill callback may have already requested Decode cancellation.
++            # Avoid interrupting the response context while it handles cancellation.
++            p_task.remove_done_callback(cancel_decode_on_failure)
++            for task in tasks:
++                if not task.done() and not task.cancelling():
++                    task.cancel()
++            await asyncio.gather(*tasks, return_exceptions=True)
++            log_lifecycle(request_id, "proxy", "closed", started=started)
+ 
+-        return StreamingResponse(generate_stream(), media_type="application/json")
+ 
+-    except Exception as e:
+-        import sys
+-        import traceback
++async def _handle_completions(api: str, request: Request):
++    if not app.state.ready.is_set():
++        raise HTTPException(status_code=503, detail="Service Unavailable")
+ 
+-        exc_info = sys.exc_info()
+-        print(f"Error occurred in disagg prefill proxy server - {api} endpoint")
+-        print(e)
+-        print("".join(traceback.format_exception(*exc_info)))
+-        raise
++    payload = await request.json()
++    request_id = str(uuid.uuid4())
++    client_id = request.headers.get("X-Request-Id", "")
++    if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,160}", client_id):
++        client_id = ""
++    prefill = get_next_client(request.app, "prefill")
++    client_info, rank = prefill
++    decode = get_next_client(request.app, "decode")
++    engine_id = client_info["dp_engine_id"][rank]
++    headers = {
++        "X-Request-Id": request_id,
++        "X-Transfer-Id": f"xfer-{request_id}",
++        "X-Prefill-DP": str(rank),
++        "X-Remote-Engine-Id": engine_id,
++    }
++    if client_id:
++        headers["X-Client-Request-Id"] = client_id
++    log_lifecycle(
++        request_id,
++        "proxy",
++        "route",
++        client_request_id=client_id or None,
++        prefill_dp=rank,
++        remote_engine_id=engine_id,
++        prefill_origin=str(client_info["client"].base_url),
++        decode_origin=str(decode["client"].base_url),
++    )
++    return CoordinatedResponse(prefill, decode["client"], api, payload, headers)
+ 
+ 
+ @app.post("/v1/completions")
+diff --git a/vllm/model_executor/layers/quantization/utils/flashinfer_fp4_moe.py b/vllm/model_executor/layers/quantization/utils/flashinfer_fp4_moe.py
+index c5a299e..5ccc098 100644
+--- a/vllm/model_executor/layers/quantization/utils/flashinfer_fp4_moe.py
++++ b/vllm/model_executor/layers/quantization/utils/flashinfer_fp4_moe.py
+@@ -435,6 +435,20 @@ def prepare_nvfp4_moe_layer_for_fi_or_cutlass(
+             is_gated_activation=is_gated,
+         )
+     else:
++        if (
++            backend == NvFp4MoeBackend.FLASHINFER_CUTLASS
++            and is_act_and_mul
++            and (w2.size(-1) * 2) % 64 != 0
++        ):
++            # Align the two reordered projections separately before swizzling.
++            # A 64-aligned intermediate gives 128-aligned fused scale rows.
++            w13, w13_scale, w2, w2_scale, padded_intermediate = (
++                align_fp4_moe_weights_for_fi(
++                    w13, w13_scale, w2, w2_scale, is_act_and_mul, min_alignment=64
++                )
++            )
++            layer.moe_config.intermediate_size_per_partition = padded_intermediate
++
+         # Swizzle the block scales for other FI NVFP4 MoE kernels.
+         w13_scale = swizzle_blockscale(w13_scale)
+ 
+diff --git a/vllm/models/deepseek_v41/attention.py b/vllm/models/deepseek_v41/attention.py
+index b7d823d..c79e566 100644
+--- a/vllm/models/deepseek_v41/attention.py
++++ b/vllm/models/deepseek_v41/attention.py
+@@ -1259,9 +1259,15 @@ class DeepseekV4IndexerCache(torch.nn.Module, AttentionLayerBase):
+             # stride, which packs every layer's page in this layout, and need
+             # it 512B-aligned; the main KV record read from the same blocks
+             # needs its own TMA stride, so keep both.
++            # Sparse MQA pages by block stride. The SM120 fallback scores
++            # the dense MXFP4 cache, which uses the ordinary page layout.
+             block_stride_alignment=(
+                 math.lcm(512, page_alignment)
+-                if self.sparse_logits and not self.rocm_mxfp4
++                if (
++                    self.sparse_logits
++                    and not self.rocm_mxfp4
++                    and current_platform.is_device_capability_family(100)
++                )
+                 else None
+             ),
+         )
+@@ -1275,7 +1281,12 @@ class DeepseekV4IndexerCache(torch.nn.Module, AttentionLayerBase):
+             )
+ 
+             return DeepseekV41RocmMxfp4IndexerBackend
+-        if self.sparse_logits:
++        # DeepseekV41SparseIndexerBackend builds DeepGEMM sparse-MQA scratch
++        # and refuses anything but SM100. On SM120 the layer scores the MXFP4
++        # cache with the dense indexer and still applies the candidate mask.
++        if self.sparse_logits and current_platform.is_device_capability_family(
++            100
++        ):
+             return DeepseekV41SparseIndexerBackend
+         return DeepseekV41IndexerBackend
+ 
+@@ -1389,8 +1400,21 @@ class DeepseekV4Indexer(nn.Module):
+             and candidate_block_buffer is not None
+             and not candidate_write
+         )
++        # SparseMQAIndexer calls DeepGEMM sparse MQA + DeepSelect, both
++        # built for SM100 only. On SM120 the dense FP4 indexer still applies
++        # the candidate-block mask, so the two-level selection remains.
++        use_sparse_kernel = (
++            use_sparse_logits
++            and current_platform.is_device_capability_family(100)
++        )
++        if use_sparse_logits and not use_sparse_kernel:
++            logger.warning_once(
++                "indexer_sparse_logits is set, but the sparse MQA kernel "
++                "requires SM100. This GPU scores the MXFP4 indexer cache "
++                "and masks logits to the candidate blocks."
++            )
+         self.indexer_op: SparseAttnIndexer | SparseMQAIndexer | RocmSparseMQAIndexer
+-        if use_sparse_logits:
++        if use_sparse_kernel:
+             if not self.use_fp4_kv:
+                 raise ValueError(
+                     "attention_config.indexer_sparse_logits requires the MXFP4 "
+@@ -1426,8 +1450,10 @@ class DeepseekV4Indexer(nn.Module):
+             )
+         # The fused Q kernel writes the per-head weights in the dtype the
+         # scoring kernels take, so no cast runs per step.
++        # Sparse MQA takes bf16 weights on SM100. The SM120 dense FP4 kernels
++        # accept float32 weights only.
+         self.indexer_weights_dtype = (
+-            self.mqa_cls.weights_dtype if use_sparse_logits else torch.float32
++            self.mqa_cls.weights_dtype if use_sparse_kernel else torch.float32
+         )
+ 
+     def _produce_k(
+diff --git a/vllm/models/deepseek_v41/common/engram.py b/vllm/models/deepseek_v41/common/engram.py
+index e39958d..3f99eec 100644
+--- a/vllm/models/deepseek_v41/common/engram.py
++++ b/vllm/models/deepseek_v41/common/engram.py
+@@ -898,7 +898,47 @@ class DPSharedEngramStorage:
+         return self._views
+ 
+ 
+-def can_share_engram_tables(layout: EngramLayout, block_size: int = 32) -> bool:
++def engram_embed_storage_spec(hf_config) -> tuple[bool, int]:
++    """Return packed MXFP4 and the scale block size for Engram tables.
++
++    ``engram_embed_quant=mxfp4`` stores two 4-bit values per byte
++    (``head_dim // 2`` weight bytes) plus one scale byte per block.
++    FP8 stores one byte per ``head_dim`` element. The shm pre-check and
++    the allocator must use the same count.
++    """
++    hf_quant = getattr(hf_config, "quantization_config", None) or {}
++    if not isinstance(hf_quant, dict):
++        to_dict = getattr(hf_quant, "to_dict", None)
++        hf_quant = to_dict() if callable(to_dict) else {}
++    if not isinstance(hf_quant, dict):
++        hf_quant = {}
++    embed_quant = hf_quant.get("engram_embed_quant", "fp8")
++    if embed_quant not in ("fp8", "mxfp4"):
++        raise ValueError(
++            f"Unsupported engram_embed_quant {embed_quant!r}; expected fp8 or mxfp4"
++        )
++    block_size = int(hf_quant.get("engram_embed_block_size", 32))
++    if block_size <= 0:
++        raise ValueError(
++            f"engram_embed_block_size must be positive, got {block_size}"
++        )
++    return embed_quant == "mxfp4", block_size
++
++
++def engram_table_num_bytes(
++    layout: EngramLayout, *, packed_fp4: bool, block_size: int
++) -> int:
++    """Bytes for one full copy of every Engram layer, weights plus scales."""
++    row_bytes = layout.head_dim // 2 if packed_fp4 else layout.head_dim
++    scale_bytes = layout.head_dim // block_size
++    return sum(layout.num_embeddings) * (row_bytes + scale_bytes)
++
++
++def can_share_engram_tables(
++    layout: EngramLayout,
++    block_size: int = 32,
++    packed_fp4: bool = False,
++) -> bool:
+     """Whether co-located DP replicas exist and /dev/shm can hold the full tables."""
+     if get_engram_dp_size() == 1:
+         logger.warning_once(
+@@ -906,8 +946,20 @@ def can_share_engram_tables(layout: EngramLayout, block_size: int = 32) -> bool:
+             "storing the offloaded tables per rank instead of sharing them."
+         )
+         return False
+-    num_bytes = sum(layout.num_embeddings) * (
+-        layout.head_dim + layout.head_dim // block_size
++    row_bytes = layout.head_dim // 2 if packed_fp4 else layout.head_dim
++    scale_bytes = layout.head_dim // block_size
++    num_bytes = engram_table_num_bytes(
++        layout, packed_fp4=packed_fp4, block_size=block_size
++    )
++    logger.info(
++        "Engram shared-table size: %.2f GiB (%d bytes), packed_fp4=%s, "
++        "row_bytes=%d, scale_bytes=%d, block_size=%d",
++        num_bytes / 1024**3,
++        num_bytes,
++        packed_fp4,
++        row_bytes,
++        scale_bytes,
++        block_size,
+     )
+     group = get_engram_dp_group()
+     assert group is not None
+@@ -1960,31 +2012,19 @@ class Engram(nn.Module):
+         vllm_config = get_current_vllm_config()
+         engram_config = vllm_config.engram_config
+         assert engram_config is not None
+-        hf_quant = (
+-            getattr(vllm_config.model_config.hf_config, "quantization_config", None)
+-            or {}
++        packed_fp4, block_size = engram_embed_storage_spec(
++            vllm_config.model_config.hf_config
+         )
+-        if not isinstance(hf_quant, dict):
+-            to_dict = getattr(hf_quant, "to_dict", None)
+-            hf_quant = to_dict() if callable(to_dict) else {}
+-        embed_quant = (
+-            hf_quant.get("engram_embed_quant", "fp8")
+-            if isinstance(hf_quant, dict)
+-            else "fp8"
+-        )
+-        if embed_quant not in ("fp8", "mxfp4"):
+-            raise ValueError(
+-                f"Unsupported engram_embed_quant {embed_quant!r}; expected fp8 or mxfp4"
+-            )
+         return ParallelEngramEmbedding(
+             layout.num_embeddings[layer_hash_index],
+             layout.head_dim,
+             tuple(size for order in layout.primes[layer_hash_index] for size in order),
++            block_size=block_size,
+             cpu_offload=engram_config.cpu_offload,
+             dp_shared_memory=bool(engram_config.dp_shared_memory),
+             use_thp=engram_config.use_thp,
+             disk_offload_dir=engram_config.disk_offload_dir,
+-            packed_fp4=embed_quant == "mxfp4",
++            packed_fp4=packed_fp4,
+         )
+ 
+     def _init_staging(self, max_tokens: int, head_dim: int) -> None:
+diff --git a/vllm/models/deepseek_v41/common/ops/cache_utils.py b/vllm/models/deepseek_v41/common/ops/cache_utils.py
+index a6139c7..d5d15e1 100644
+--- a/vllm/models/deepseek_v41/common/ops/cache_utils.py
++++ b/vllm/models/deepseek_v41/common/ops/cache_utils.py
+@@ -857,6 +857,7 @@ def compute_global_topk_indices_and_lens(
+         block_table,
+         block_table.stride(0),
+         block_size,
++        block_table.shape[-1],
+         is_valid_token,
+         TRITON_BLOCK_SIZE=1024,
+     )
+@@ -875,6 +876,7 @@ def _compute_global_topk_indices_and_lens_kernel(
+     block_table_ptr,
+     block_table_stride: tl.constexpr,
+     block_size: tl.constexpr,
++    max_blocks,
+     is_valid_token_ptr,
+     TRITON_BLOCK_SIZE: tl.constexpr,
+ ):
+@@ -892,23 +894,28 @@ def _compute_global_topk_indices_and_lens_kernel(
+             mask=mask,
+             other=-1,
+         )
+-        is_valid = local_idx >= 0
+-
++        # Negative local ids are padding. A local id past the block table is
++        # also not a slot: loading it walks off the row and the fault shows
++        # up later, at the SM120 page compact.
+         block_indices = local_idx // block_size
++        in_table = (
++            (local_idx >= 0) & (block_indices >= 0) & (block_indices < max_blocks)
++        )
+         block_numbers = tl.load(
+             block_table_ptr + req_idx * block_table_stride + block_indices,
+-            mask=mask & is_valid,
++            mask=mask & in_table,
++            other=0,
+         )
+         block_offsets = local_idx % block_size
+ 
+         slot_ids = block_numbers * block_size + block_offsets
+-        slot_ids = tl.where(is_valid, slot_ids, -1)
++        slot_ids = tl.where(in_table, slot_ids, -1)
+         tl.store(
+             global_topk_indices_ptr + token_idx * global_topk_indices_stride + offset,
+             slot_ids,
+             mask=mask,
+         )
+-        count += tl.sum(is_valid.to(tl.int32), axis=0)
++        count += tl.sum(in_table.to(tl.int32), axis=0)
+ 
+     # Zero out length for padding tokens.
+     tl.store(topk_lens_ptr + token_idx, tl.where(is_valid_token, count, 0))
+diff --git a/vllm/models/deepseek_v41/nvidia/flashinfer_sparse.py b/vllm/models/deepseek_v41/nvidia/flashinfer_sparse.py
+index 2c2e747..11fd748 100644
+--- a/vllm/models/deepseek_v41/nvidia/flashinfer_sparse.py
++++ b/vllm/models/deepseek_v41/nvidia/flashinfer_sparse.py
+@@ -6,6 +6,10 @@ from typing import TYPE_CHECKING, ClassVar, cast
+ 
+ import torch
+ 
++from vllm.logger import init_logger
++
++logger = init_logger(__name__)
++
+ from vllm.config import VllmConfig
+ from vllm.config.cache import CacheDType
+ from vllm.forward_context import get_forward_context
+@@ -105,6 +109,55 @@ def _sm120_page_tokens_are_contiguous(pool: torch.Tensor, page: int) -> bool:
+     return pool.stride(0) == page * token_stride
+ 
+ 
++def _sm120_footer_scale_bytes(row_bytes: int) -> int | None:
++    """UE8M0 footer width for the V4 (584 B) and V4.1 (528 B) records."""
++    if row_bytes == 584:
++        return 8
++    if row_bytes == 528:
++        return 16
++    return None
++
++
++def _mask_sm120_oob(
++    indices: torch.Tensor | None, n_blocks: int, page: int
++) -> torch.Tensor | None:
++    if indices is None:
++        return None
++    max_token = n_blocks * page
++    in_range = (indices >= 0) & (indices < max_token)
++    absent = indices.new_full((), -1)
++    return torch.where(in_range, indices, absent)
++
++
++def _copy_sm120_footer_pages(
++    pool: torch.Tensor, blocks: torch.Tensor, page: int
++) -> torch.Tensor:
++    """Widen a shorter footer page to 64 tokens without splitting records.
++
++    A page is ``page * data`` bytes followed by ``page * scale`` bytes. The
++    SM120 kernel reads that blob through a packed ``[page, row]`` view. It
++    does not want each token's scale moved to the end of a 584-byte row.
++    """
++    row = int(pool.shape[-1])
++    scale = _sm120_footer_scale_bytes(row)
++    if scale is None:
++        raise RuntimeError(
++            f"SM120 footer compact does not understand a {row}-byte KV record."
++        )
++    data = row - scale
++    src = pool.as_strided((pool.shape[0], page * row), (pool.stride(0), 1))
++    gathered = src.index_select(0, blocks)
++    n = int(blocks.shape[0])
++    dst_page = _SM120_PREFILL_PAGE
++    dst = pool.new_zeros((n, dst_page * row))
++    dst[:, : page * data].copy_(gathered[:, : page * data])
++    dst_scale = dst_page * data
++    dst[:, dst_scale : dst_scale + page * scale].copy_(
++        gathered[:, page * data : page * row]
++    )
++    return dst.view(n, dst_page, 1, row)
++
++
+ def _compact_sm120_prefill_pages(
+     pool: torch.Tensor, indices: torch.Tensor | None, page: int
+ ) -> tuple[torch.Tensor, torch.Tensor | None]:
+@@ -116,21 +169,35 @@ def _compact_sm120_prefill_pages(
+     """
+     tail = pool.shape[2:]
+     if indices is None or indices.numel() == 0:
+-        widened = pool.new_zeros((pool.shape[0], _SM120_PREFILL_PAGE, *tail))
+-        widened[:, :page].copy_(pool)
+-        return widened, indices
+-    valid = indices >= 0
+-    src = indices.clamp(min=0)
+-    blocks = torch.unique(src[valid] // page)
++        n = int(pool.shape[0])
++        blocks = torch.arange(n, device=pool.device, dtype=torch.int64)
++        return _copy_sm120_footer_pages(pool, blocks, page), indices
++    # A block id past the pool makes index_select raise a device-side fault.
++    # CUDA reports that fault at the next op, which is this unique, and the
++    # other TP ranks then sit in the step. Warmup block tables are shorter
++    # than the dummy top-k, so drop those ids before the gather and hand the
++    # kernel a -1 it already treats as an empty slot.
++    n_blocks = int(pool.shape[0])
++    max_token = n_blocks * page
++    in_range = (indices >= 0) & (indices < max_token)
++    absent = indices.new_full((), -1)
++    if n_blocks == 0 or not bool(in_range.any()):
++        widened = pool.new_zeros((1, _SM120_PREFILL_PAGE, *tail))
++        return widened, torch.where(in_range, indices, absent)
++    src = indices.clamp(min=0, max=max_token - 1)
++    blocks = torch.unique(src[in_range] // page)
++    blocks = blocks[(blocks >= 0) & (blocks < n_blocks)]
+     if blocks.numel() == 0:
+         widened = pool.new_zeros((1, _SM120_PREFILL_PAGE, *tail))
+-        return widened, indices
+-    widened = pool.new_zeros((int(blocks.shape[0]), _SM120_PREFILL_PAGE, *tail))
+-    widened[:, :page].copy_(pool.index_select(0, blocks))
+-    new_block = torch.searchsorted(blocks, src // page)
++        return widened, torch.where(in_range, indices, absent)
++    blocks = blocks.to(torch.int64)
++    widened = _copy_sm120_footer_pages(pool, blocks, page)
++    new_block = torch.searchsorted(blocks, (src // page).to(torch.int64))
++    # searchsorted returns blocks.numel() for values above the last block.
++    new_block = new_block.clamp(max=int(blocks.shape[0]) - 1)
+     remapped = new_block * _SM120_PREFILL_PAGE + src % page
+     remapped = remapped.to(dtype=indices.dtype)
+-    return widened, torch.where(valid, remapped, indices)
++    return widened, torch.where(in_range, remapped, absent)
+ 
+ 
+ def present_sm120_prefill_compressed(
+@@ -146,10 +213,26 @@ def present_sm120_prefill_compressed(
+     if pool.ndim != 4 or pool.shape[2] != 1:
+         return pool, indices
+     page = int(pool.shape[1])
+-    if page == _SM120_PREFILL_PAGE or page == 0:
++    # page == 64 is the kernel's native size, but a shared physical block is
++    # not a dense token span: its block stride is a 576-byte multiple larger
++    # than page * row. Handing that view to the SM120 prefill kernel faults
++    # (illegal address reported later at the next compact). Copy the blocks
++    # named by ``indices`` into a dense 64-row page, including c1 pools.
++    if page == 0 or page > _SM120_PREFILL_PAGE:
+         return pool, indices
+-    if page > _SM120_PREFILL_PAGE or _SM120_PREFILL_PAGE % page != 0:
++    if page != _SM120_PREFILL_PAGE and _SM120_PREFILL_PAGE % page != 0:
+         return pool, indices
++    if page == _SM120_PREFILL_PAGE:
++        # Native page. A padded block stride is the packed-pool layout and
++        # still addresses the footer. Rewriting those bytes was what moved
++        # the sampled token, but not onto the right one.
++        logger.warning_once(
++            "SM120 present keeps page %d shape=%s stride=%s",
++            page,
++            tuple(pool.shape),
++            tuple(pool.stride()),
++        )
++        return pool, _mask_sm120_oob(indices, int(pool.shape[0]), page)
+     if _sm120_page_tokens_are_contiguous(pool, page):
+         flat = pool.reshape(-1, *pool.shape[2:])
+         extra = (-flat.shape[0]) % _SM120_PREFILL_PAGE
+@@ -158,6 +241,12 @@ def present_sm120_prefill_compressed(
+                 [flat, flat.new_zeros((extra, *flat.shape[2:]))], dim=0
+             )
+         return flat.view(-1, _SM120_PREFILL_PAGE, *flat.shape[1:]), indices
++    logger.warning_once(
++        "SM120 present widens page %d shape=%s stride=%s",
++        page,
++        tuple(pool.shape),
++        tuple(pool.stride()),
++    )
+     return _compact_sm120_prefill_pages(pool, indices, page)
+ 
+ 
+@@ -913,29 +1002,41 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
+             raise RuntimeError(
+                 "Compressed sparse MLA decode requires compressed sparse indices."
+             )
+-        # DSpark makes one decode step wider than 64 tokens. That launch uses
+-        # the prefill kernel, which rejects the 32-state c2 page.
+-        if (
+-            extra_cache is not None
+-            and q.shape[0] > _SM120_PREFILL_PAGE
+-        ):
+-            extra_cache, extra_sparse_indices = present_sm120_prefill_compressed(
+-                extra_cache, extra_sparse_indices
++        # DSpark makes one decode step wider than 64 tokens. FlashInfer then
++        # uses its prefill kernel, which rejects the 32-state c2 page.
++        # Rewriting those pages is data-dependent and does a host sync, so a
++        # FULL decode CUDA graph cannot capture it. The decode kernel accepts
++        # the native page for a step of at most 64 tokens, and each token's
++        # indices are independent, so wide steps launch that kernel in chunks.
++        def launch(token_q, token_out, token_swa_indices, token_swa_lens, token_extra, token_extra_lens):
++            flashinfer_trtllm_batch_decode_sparse_mla_dsv4(
++                query=token_q,
++                swa_kv_cache=swa_cache,
++                workspace_buffer=self._get_workspace(token_q.device),
++                sparse_indices=token_swa_indices,
++                compressed_kv_cache=extra_cache,
++                out=token_out,
++                bmm1_scale=self.scale,
++                sinks=self.attn_sink,
++                kv_layout="NHD",
++                swa_topk_lens=token_swa_lens,
++                extra_sparse_indices=token_extra,
++                extra_sparse_topk_lens=token_extra_lens,
+             )
+-        flashinfer_trtllm_batch_decode_sparse_mla_dsv4(
+-            query=q,
+-            swa_kv_cache=swa_cache,
+-            workspace_buffer=self._get_workspace(q.device),
+-            sparse_indices=swa_indices,
+-            compressed_kv_cache=extra_cache,
+-            out=output,
+-            bmm1_scale=self.scale,
+-            sinks=self.attn_sink,
+-            kv_layout="NHD",
+-            swa_topk_lens=swa_lens,
+-            extra_sparse_indices=extra_sparse_indices,
+-            extra_sparse_topk_lens=extra_sparse_lengths,
+-        )
++
++        if q.shape[0] <= _SM120_PREFILL_PAGE:
++            launch(q, output, swa_indices, swa_lens, extra_sparse_indices, extra_sparse_lengths)
++        else:
++            for start in range(0, q.shape[0], _SM120_PREFILL_PAGE):
++                end = start + _SM120_PREFILL_PAGE
++                launch(
++                    q[start:end],
++                    output[start:end],
++                    swa_indices[start:end],
++                    swa_lens[start:end],
++                    None if extra_sparse_indices is None else extra_sparse_indices[start:end],
++                    None if extra_sparse_lengths is None else extra_sparse_lengths[start:end],
++                )
+ 
+     def _forward_prefill(
+         self,
+@@ -1033,23 +1134,29 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
+             q_chunk = q[query_start:query_end]
+             swa_indices_chunk = swa_metadata.prefill_swa_indices[query_start:query_end]
+             swa_lens_chunk = swa_metadata.prefill_swa_lens[query_start:query_end]
++            # Present from the original pools. A previous chunk's compacted
++            # view is not the cache the next chunk's indices name.
++            swa_cache_chunk, swa_indices_chunk = present_sm120_prefill_compressed(
++                swa_kv_paged, swa_indices_chunk
++            )
+             if extra_kv_paged is not None and extra_sparse_indices_chunk is None:
+                 raise RuntimeError(
+                     "Compressed sparse MLA prefill requires compressed sparse indices."
+                 )
++            extra_cache_chunk = None
+             if extra_kv_paged is not None:
+-                # SM120 prefill rejects the 32-state c2 page. Present 64.
+-                extra_kv_paged, extra_sparse_indices_chunk = (
++                # SM120 prefill is instantiated for dense 64-token pages.
++                extra_cache_chunk, extra_sparse_indices_chunk = (
+                     present_sm120_prefill_compressed(
+                         extra_kv_paged, extra_sparse_indices_chunk
+                     )
+                 )
+             flashinfer_trtllm_batch_decode_sparse_mla_dsv4(
+                 query=q_chunk,
+-                swa_kv_cache=swa_kv_paged,
++                swa_kv_cache=swa_cache_chunk,
+                 workspace_buffer=self._get_workspace(q.device),
+                 sparse_indices=swa_indices_chunk,
+-                compressed_kv_cache=extra_kv_paged,
++                compressed_kv_cache=extra_cache_chunk,
+                 out=output[query_start:query_end],
+                 bmm1_scale=self.scale,
+                 sinks=self.attn_sink,
+diff --git a/vllm/models/deepseek_v41/nvidia/model.py b/vllm/models/deepseek_v41/nvidia/model.py
+index fadf92d..0670d7d 100644
+--- a/vllm/models/deepseek_v41/nvidia/model.py
++++ b/vllm/models/deepseek_v41/nvidia/model.py
+@@ -105,6 +105,7 @@ from ..common.engram import (
+     EngramLayout,
+     NgramHashState,
+     can_share_engram_tables,
++    engram_embed_storage_spec,
+     gather_engram_hashes,
+ )
+ from ..common.mm_preprocess import IMAGE_SENTINEL_BASE_ID, image_sentinel_mask
+@@ -643,8 +644,8 @@ class DeepseekV4DecoderLayer(nn.Module):
+         residual: torch.Tensor,
+     ) -> torch.Tensor:
+         """Run the boundary pre-mix and publish global cache state only."""
+-        if self.engram is not None or self.use_sequence_parallel:
+-            raise RuntimeError("Encoder-only boundary requires no Engram or SP.")
++        if self.engram is not None:
++            raise RuntimeError("Encoder-only boundary requires no Engram.")
+         *_, x, _, _ = mhc_shifted_post_pre(
+             x,
+             residual,
+@@ -663,6 +664,8 @@ class DeepseekV4DecoderLayer(nn.Module):
+             norm_eps=self.attn_norm.variance_epsilon,
+             reduce_results=self.fuse_mhc_all_reduce,
+         )
++        if self.use_sequence_parallel:
++            x = sp_all_gather(x)[: positions.shape[0]]
+         self.attn.write_global_cache(positions, x)
+         return x
+ 
+@@ -793,7 +796,14 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
+             and engram_config is not None
+             and engram_config.dp_shared_memory
+         ):
+-            engram_config.dp_shared_memory = can_share_engram_tables(self.engram_layout)
++            packed_fp4, block_size = engram_embed_storage_spec(
++                vllm_config.model_config.hf_config
++            )
++            engram_config.dp_shared_memory = can_share_engram_tables(
++                self.engram_layout,
++                block_size=block_size,
++                packed_fp4=packed_fp4,
++            )
+ 
+         if self.engram_layout is not None and engram_config and engram_config.use_thp:
+             # Release old checkpoint cache before allocating the Engram host tables.
+diff --git a/vllm/v1/attention/backends/mla/indexer.py b/vllm/v1/attention/backends/mla/indexer.py
+index 70b5610..56efc63 100644
+--- a/vllm/v1/attention/backends/mla/indexer.py
++++ b/vllm/v1/attention/backends/mla/indexer.py
+@@ -87,11 +87,15 @@ def dsa_indexer_uses_fp4(vllm_config: VllmConfig) -> bool:
+                 "aiter with VLLM_ROCM_USE_AITER=1."
+             )
+         return True
+-    if use_fp4 and not current_platform.is_device_capability_family(100):
++    # SM100 uses DeepGEMM sparse MQA. SM120 (RTX 6000D) has the dense
++    # FP4 paged-MQA kernels in this DeepGEMM build; DeepSelect does not.
++    if use_fp4 and not (
++        current_platform.is_device_capability_family(100)
++        or current_platform.is_device_capability_family(120)
++    ):
+         raise ValueError(
+-            "indexer_kv_dtype='mxfp4' requires Blackwell datacenter GPUs "
+-            "(sm_10x, e.g. B200/GB200); sm_120 (consumer Blackwell) and "
+-            "earlier architectures are not supported."
++            "indexer_kv_dtype='mxfp4' requires Blackwell GPUs "
++            "(sm_100 or sm_120); earlier architectures are not supported."
+         )
+     return use_fp4
+ 
+diff --git a/vllm/v1/sample/logits_processor/builtin.py b/vllm/v1/sample/logits_processor/builtin.py
+index 99dd157..0b24c8e 100644
+--- a/vllm/v1/sample/logits_processor/builtin.py
++++ b/vllm/v1/sample/logits_processor/builtin.py
+@@ -4,6 +4,8 @@ from collections.abc import Callable, Sequence
+ from typing import TYPE_CHECKING, TypeVar
+ 
+ import numpy as np
++import os
++
+ import torch
+ 
+ from vllm import SamplingParams
+@@ -196,6 +198,16 @@ class MinTokensLogitsProcessor(LogitsProcessor):
+         params: SamplingParams, _: list[int] | None, output_tok_ids: list[int]
+     ) -> tuple[int, Sequence[int], set[int], bool] | None:
+         min_tokens = params.min_tokens
++        # ADVICE-58 Decode-only: PD remote-KV decode — forbid EOS as first token.
++        # Mooncake clears do_remote_prefill in update_state_after_alloc before
++        # first-token sampling; transfer_id remains on the same dict object.
++        if os.environ.get("VLLM_ADVICE58_MASK_EOS_FIRST_AFTER_REMOTE_KV") == "1":
++            extra = params.extra_args or {}
++            kv = extra.get("kv_transfer_params") if isinstance(extra, dict) else None
++            if isinstance(kv, dict) and (
++                kv.get("do_remote_prefill") or kv.get("transfer_id") is not None
++            ):
++                min_tokens = max(int(min_tokens or 0), 1)
+         if not min_tokens or len(output_tok_ids) >= min_tokens:
+             return None
+         return (
+diff --git a/vllm/v1/worker/gpu/sample/logit_bias.py b/vllm/v1/worker/gpu/sample/logit_bias.py
+index 53e2080..aa8515e 100644
+--- a/vllm/v1/worker/gpu/sample/logit_bias.py
++++ b/vllm/v1/worker/gpu/sample/logit_bias.py
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ from typing import TYPE_CHECKING
++import os
+ 
+ import numpy as np
+ import torch
+@@ -92,6 +93,17 @@ class LogitBiasState(LogitsProcessor):
+ 
+         # Min tokens.
+         min_tokens = sampling_params.min_tokens
++        # ADVICE-58/08c Decode-only (V2 runner): PD remote-KV decode —
++        # forbid EOS as first token. Mooncake clears do_remote_prefill in
++        # update_state_after_alloc before first-token sampling; transfer_id
++        # remains on SamplingParams.extra_args["kv_transfer_params"].
++        if os.environ.get("VLLM_ADVICE58_MASK_EOS_FIRST_AFTER_REMOTE_KV") == "1":
++            extra = sampling_params.extra_args or {}
++            kv = extra.get("kv_transfer_params") if isinstance(extra, dict) else None
++            if isinstance(kv, dict) and (
++                kv.get("do_remote_prefill") or kv.get("transfer_id") is not None
++            ):
++                min_tokens = max(int(min_tokens or 0), 1)
+         min_len = prompt_len + min_tokens
+         self.min_lens.np[req_idx] = min_len
+         stop_token_ids = sampling_params.all_stop_token_ids
