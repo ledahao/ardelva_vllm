@@ -1,0 +1,11 @@
+ .../mooncake_connector/mooncake_connector_proxy.py | 391 +++++++++++++++++----
+ .../quantization/utils/flashinfer_fp4_moe.py       |  14 +
+ vllm/models/deepseek_v41/attention.py              |  34 +-
+ vllm/models/deepseek_v41/common/engram.py          |  78 +++-
+ vllm/models/deepseek_v41/common/ops/cache_utils.py |  17 +-
+ .../deepseek_v41/nvidia/flashinfer_sparse.py       | 185 ++++++++--
+ vllm/models/deepseek_v41/nvidia/model.py           |  16 +-
+ vllm/v1/attention/backends/mla/indexer.py          |  12 +-
+ vllm/v1/sample/logits_processor/builtin.py         |  12 +
+ vllm/v1/worker/gpu/sample/logit_bias.py            |  12 +
+ 10 files changed, 630 insertions(+), 141 deletions(-)

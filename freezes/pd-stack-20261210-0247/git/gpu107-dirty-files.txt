@@ -1,0 +1,10 @@
+examples/disaggregated/mooncake_connector/mooncake_connector_proxy.py
+vllm/model_executor/layers/quantization/utils/flashinfer_fp4_moe.py
+vllm/models/deepseek_v41/attention.py
+vllm/models/deepseek_v41/common/engram.py
+vllm/models/deepseek_v41/common/ops/cache_utils.py
+vllm/models/deepseek_v41/nvidia/flashinfer_sparse.py
+vllm/models/deepseek_v41/nvidia/model.py
+vllm/v1/attention/backends/mla/indexer.py
+vllm/v1/sample/logits_processor/builtin.py
+vllm/v1/worker/gpu/sample/logit_bias.py

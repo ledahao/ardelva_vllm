@@ -1,0 +1,122 @@
+ M examples/disaggregated/mooncake_connector/mooncake_connector_proxy.py
+ M vllm/model_executor/layers/quantization/utils/flashinfer_fp4_moe.py
+ M vllm/models/deepseek_v41/attention.py
+ M vllm/models/deepseek_v41/common/engram.py
+ M vllm/models/deepseek_v41/common/ops/cache_utils.py
+ M vllm/models/deepseek_v41/nvidia/flashinfer_sparse.py
+ M vllm/models/deepseek_v41/nvidia/model.py
+ M vllm/v1/attention/backends/mla/indexer.py
+ M vllm/v1/sample/logits_processor/builtin.py
+ M vllm/v1/worker/gpu/sample/logit_bias.py
+?? dsv41-encoder-only.patch
+?? examples/disaggregated/dsv41_encoder_prefill/launch_pd_proxy.sh
+?? examples/disaggregated/dsv41_encoder_prefill/launch_pd_proxy.sh.pre-apikey-backup
+?? examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak-R4-b12x-20261105-091526
+?? examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak-opt-A-sparse-20261104-144144
+?? examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak-opt-A-sparse-20261104-144151
+?? examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak-opt-C-ar-pp-20261104-162942
+?? examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak-opt-C-ar-pp-20261104-170138
+?? examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak-opt-C-ar-pp-20261104-172216
+?? examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak-opt-R1
+?? examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak-opt-R1-good
+?? examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak-opt-R1b
+?? examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak-opt-R2
+?? examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak-opt-R2-hung
+?? examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak-opt-R3
+?? examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak-opt-R3-car
+?? examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak-opt-R4-pre
+?? examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak-opt-R6-nccl-algo-ring
+?? examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak-opt-R6-pre-revert
+?? examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak-opt-custom-p2p-20261104-185251
+?? examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak-opt-loop-20261105-R1-p2p0-20261105-005729
+?? examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak-opt-loop-20261105-R5-p2p0-20261105-103028
+?? examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak-opt-mxfp8-cutedsl-20261104-183648
+?? examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak-opt-nccl-symm-20261104-182856
+?? examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak-pre-profile-R3-115910
+?? examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak-pre-profile-nvme-20261104-181350
+?? examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak-pre-profile-nvme-20261104-181421
+?? examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak-pre-restore-disable-car-20261105-132308
+?? examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak-prefill-disk-offload-20261104-170632
+?? examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak-profile-enabled-123132
+?? examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak.R10-pre-custom-ar-20261105-132117
+?? examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak.R10-pre-custom-ar-20261105-180020
+?? examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak.R7-cleanretry-20261105-125448
+?? examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak.R7-cleanretry-20261105-125500
+?? examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak.R7-omp-20261105-122634
+?? examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak.R7-omp-revert-20261105-124810
+?? examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak.R7-omp-revert-20261105-124820
+?? examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak.R7-pin-20261105-125903
+?? examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak.R8-moe-cutlass-20261105-125500
+?? examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak.R8-moe-fi-b12x-20261105-125220
+?? examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak.R8-reclaim-20261105-130430
+?? examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak.R8-strip-cutlass-20261105-131220
+?? examples/disaggregated/dsv41_encoder_prefill/smoke_pd.py
+?? examples/disaggregated/mooncake_connector/mooncake_connector_proxy.py.pre-apikey-backup
+?? recovery/
+?? vllm/model_executor/layers/quantization/utils/flashinfer_fp4_moe.py.pre-brief17-20261202.bak
+---
+位于分支 deploy/dsv41-encoder-prefill-tp2
+尚未暂存以备提交的变更：
+  （使用 "git add <文件>..." 更新要提交的内容）
+  （使用 "git restore <文件>..." 丢弃工作区的改动）
+	修改：     examples/disaggregated/mooncake_connector/mooncake_connector_proxy.py
+	修改：     vllm/model_executor/layers/quantization/utils/flashinfer_fp4_moe.py
+	修改：     vllm/models/deepseek_v41/attention.py
+	修改：     vllm/models/deepseek_v41/common/engram.py
+	修改：     vllm/models/deepseek_v41/common/ops/cache_utils.py
+	修改：     vllm/models/deepseek_v41/nvidia/flashinfer_sparse.py
+	修改：     vllm/models/deepseek_v41/nvidia/model.py
+	修改：     vllm/v1/attention/backends/mla/indexer.py
+	修改：     vllm/v1/sample/logits_processor/builtin.py
+	修改：     vllm/v1/worker/gpu/sample/logit_bias.py
+
+未跟踪的文件:
+  （使用 "git add <文件>..." 以包含要提交的内容）
+	dsv41-encoder-only.patch
+	examples/disaggregated/dsv41_encoder_prefill/launch_pd_proxy.sh
+	examples/disaggregated/dsv41_encoder_prefill/launch_pd_proxy.sh.pre-apikey-backup
+	examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak-R4-b12x-20261105-091526
+	examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak-opt-A-sparse-20261104-144144
+	examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak-opt-A-sparse-20261104-144151
+	examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak-opt-C-ar-pp-20261104-162942
+	examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak-opt-C-ar-pp-20261104-170138
+	examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak-opt-C-ar-pp-20261104-172216
+	examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak-opt-R1
+	examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak-opt-R1-good
+	examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak-opt-R1b
+	examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak-opt-R2
+	examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak-opt-R2-hung
+	examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak-opt-R3
+	examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak-opt-R3-car
+	examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak-opt-R4-pre
+	examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak-opt-R6-nccl-algo-ring
+	examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak-opt-R6-pre-revert
+	examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak-opt-custom-p2p-20261104-185251
+	examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak-opt-loop-20261105-R1-p2p0-20261105-005729
+	examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak-opt-loop-20261105-R5-p2p0-20261105-103028
+	examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak-opt-mxfp8-cutedsl-20261104-183648
+	examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak-opt-nccl-symm-20261104-182856
+	examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak-pre-profile-R3-115910
+	examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak-pre-profile-nvme-20261104-181350
+	examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak-pre-profile-nvme-20261104-181421
+	examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak-pre-restore-disable-car-20261105-132308
+	examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak-prefill-disk-offload-20261104-170632
+	examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak-profile-enabled-123132
+	examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak.R10-pre-custom-ar-20261105-132117
+	examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak.R10-pre-custom-ar-20261105-180020
+	examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak.R7-cleanretry-20261105-125448
+	examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak.R7-cleanretry-20261105-125500
+	examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak.R7-omp-20261105-122634
+	examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak.R7-omp-revert-20261105-124810
+	examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak.R7-omp-revert-20261105-124820
+	examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak.R7-pin-20261105-125903
+	examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak.R8-moe-cutlass-20261105-125500
+	examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak.R8-moe-fi-b12x-20261105-125220
+	examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak.R8-reclaim-20261105-130430
+	examples/disaggregated/dsv41_encoder_prefill/launch_prefill.sh.bak.R8-strip-cutlass-20261105-131220
+	examples/disaggregated/dsv41_encoder_prefill/smoke_pd.py
+	examples/disaggregated/mooncake_connector/mooncake_connector_proxy.py.pre-apikey-backup
+	recovery/
+	vllm/model_executor/layers/quantization/utils/flashinfer_fp4_moe.py.pre-brief17-20261202.bak
+
+修改尚未加入提交（使用 "git add" 和/或 "git commit -a"）

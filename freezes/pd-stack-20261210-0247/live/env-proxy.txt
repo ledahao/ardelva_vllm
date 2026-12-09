@@ -1,0 +1,4 @@
+HOME=/home/aaron
+MOONCAKE_BRIEF28_PROBE=1
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin
+USER=aaron

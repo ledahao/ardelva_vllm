@@ -1,0 +1,5 @@
+snapshot_time_asia_shanghai=2026-12-10 02:47:41 CST
+hostname=s107
+decode http://127.0.0.1:9000/health -> 200
+proxy http://127.0.0.1:9002/health -> 404
+prefill http://10.230.0.109:9001/health -> 200

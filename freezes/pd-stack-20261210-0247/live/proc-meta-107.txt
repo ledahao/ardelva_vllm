@@ -1,0 +1,7 @@
+host=gpu-107
+hostname=s107
+date=2026-12-10 02:47:41 CST
+decode_pid=2617983
+proxy_pid=3052953
+LISTEN 0      2048                                127.0.0.1:9000       0.0.0.0:*    users:(("VLLM::APIServer",pid=2618778,fd=38),("VLLM::APIServer",pid=2618777,fd=38),("python",pid=2617983,fd=38))
+LISTEN 0      2048                                127.0.0.1:9002       0.0.0.0:*    users:(("python",pid=3052953,fd=14))                                                                            
